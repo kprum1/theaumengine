@@ -124,56 +124,61 @@ async function syncNicheToAdvisorPool(uid, nicheIds, nicheProfile) {
 
 async function loadAssignedLeadsFromFirestore(uid) {
   if (!uid) return [];
+  const _diag = (label, data) => console.info('[db.js]', label, data !== undefined ? data : '');
   try {
-    const db   = _getDB();
-    if (!db) return [];
+    // ── NEW: Single CF call does Steps 1+2 server-side (Admin SDK) ───────────
+    // This bypasses ALL client-side Firestore queries (which were failing due to
+    // missing composite indexes and security rule evaluation on mobile/incognito).
+    // Admin SDK has no rules, no index requirements — guaranteed to work on all browsers.
+    _diag('advisorMode: calling CF to load all assignments + master_leads server-side');
 
-    // Step 1: Pull all active assignments for this advisor
-    const snap = await db.collection('lead_assignments')
-      .where('ownerUid', '==', uid)
-      .where('ownershipStatus', 'in', ['active', 'pending'])
-      .limit(1000)
-      .get();
-
-    if (snap.empty) return [];
-
-    // Build a map: masterLeadId → assignment doc data
-    const assignmentMap = {};
-    snap.docs.forEach(aDoc => {
-      const a = aDoc.data();
-      if (a.masterLeadId) {
-        assignmentMap[a.masterLeadId] = { assignmentId: aDoc.id, ...a };
-      }
-    });
-
-    const masterLeadIds = Object.keys(assignmentMap);
-    if (!masterLeadIds.length) return [];
-
-    // Step 2: Fetch master_leads via CF gateway (getLeadsByIds).
-    // Batch into chunks of 200 (CF's max) and run all chunks in parallel.
-    // On CF failure, masterLeadsById stays empty and Step 3 uses 'a' as fallback.
-    let masterLeadsById = {};
-    try {
-      const fn        = firebase.functions().httpsCallable('getLeadsByIds');
-      const CHUNK     = 200;
-      const chunks    = [];
-      for (let i = 0; i < masterLeadIds.length; i += CHUNK) {
-        chunks.push(masterLeadIds.slice(i, i + CHUNK));
-      }
-      const batchResults = await Promise.all(
-        chunks.map(chunk => fn({ ids: chunk }).then(r => r.data?.leads || []).catch(() => []))
-      );
-      batchResults.flat().forEach(lead => {
-        if (lead.id) masterLeadsById[lead.id] = lead;
-      });
-      console.info(`[db.js] CF fetched ${Object.keys(masterLeadsById).length}/${masterLeadIds.length} master_leads in ${chunks.length} batch(es)`);
-    } catch (cfErr) {
-      // DO NOT return [] — Step 3 will load all leads from 'a' (assignment doc) directly.
-      console.warn('[db.js] getLeadsByIds CF unavailable — loading from assignment docs directly:', cfErr.message);
+    if (typeof firebase === 'undefined' || typeof firebase.functions !== 'function') {
+      console.error('[db.js] ❌ firebase.functions not available — Functions SDK missing from index.html');
+      return [];
     }
 
+    const fn = firebase.functions().httpsCallable('getLeadsByIds');
+    let cfResult;
+    try {
+      const res = await fn({ advisorMode: true });
+      cfResult = res.data;
+      _diag('CF advisorMode OK', {
+        assignments: cfResult?.assignments?.length,
+        masterLeads: cfResult?.leads?.length,
+        count: cfResult?.count,
+      });
+    } catch (cfErr) {
+      console.error('[db.js] ❌ CF advisorMode FAILED', {
+        code: cfErr?.code, message: cfErr?.message, details: cfErr?.details
+      });
+      return [];
+    }
+
+    const masterLeadsList = cfResult?.leads       || [];
+    const assignmentsList = cfResult?.assignments || [];
+
+    if (assignmentsList.length === 0) {
+      _diag('advisorMode: 0 assignments returned — advisor has no active leads');
+      return [];
+    }
+
+    // Build master_leads lookup
+    const masterLeadsById = {};
+    masterLeadsList.forEach(l => { if (l.id) masterLeadsById[l.id] = l; });
+
+    // Wrap assignments as Firestore-like snap.docs for Step 3 compatibility
+    const fakeDocs = assignmentsList.map(a => ({
+      id:   a.assignmentId,
+      data: () => a,
+    }));
+
+    _diag('advisorMode: mapping to PROSPECTS schema', {
+      assignments: assignmentsList.length,
+      masterLeads: masterLeadsList.length,
+    });
+
     // Step 3: Map assignment + master_lead → PROSPECTS schema
-    const results = snap.docs.map(aDoc => {
+    const results = fakeDocs.map(aDoc => {
       const a    = aDoc.data();
       // Use master_lead from CF when available; fall back to the assignment doc itself.
       // route_production_to_master.js writes ALL lead fields to lead_assignments,
@@ -296,10 +301,15 @@ async function loadAssignedLeadsFromFirestore(uid) {
       return mapped;
     });  // end snap.docs.map()
 
-    return results.filter(Boolean);
+    const final = results.filter(Boolean);
+    const fromCF = final.filter(p => masterLeadsById[p.masterLeadId]).length;
+    _diag('advisorMode ✅ DONE', { total: final.length, fromCF, fromFallback: final.length - fromCF });
+    return final;
 
   } catch(e) {
-    console.warn('[db.js] loadAssignedLeads failed:', e);
+    console.error('[db.js] ❌ loadAssignedLeads OUTER catch:', {
+      code: e?.code, message: e?.message, stack: e?.stack?.slice(0, 300)
+    });
     return [];
   }
 }
@@ -365,7 +375,7 @@ async function updateLeadFeedbackInFirestore(assignmentId, vote, notes) {
 // One Firestore read — no aggregation API required (compat SDK compatible).
 // Operator (kosal@fin-tegration.com) gets totalLeads (global across all advisors).
 // Regular advisors get their per-UID count from leadsByAdvisor map.
-const _OPERATOR_EMAIL = 'kosal@fin-tegration.com';
+const _OPERATOR_EMAILS = ['kosal@fin-tegration.com', 'kprum1@gmail.com'];
 
 async function fetchAdvisorLeadCount(uid) {
   if (!uid) return 0;
@@ -379,7 +389,7 @@ async function fetchAdvisorLeadCount(uid) {
       return 0;
     }
     const meta = metaSnap.data();
-    const isOp = window._currentUser && window._currentUser.email === _OPERATOR_EMAIL;
+    const isOp = window._currentUser && _OPERATOR_EMAILS.includes((window._currentUser.email || '').toLowerCase());
 
     const count = isOp
       ? (meta.totalMasterLeads || meta.totalLeads || 0)  // operator → unique prospects (master_leads)
@@ -403,27 +413,41 @@ async function fetchAdvisorLeadCount(uid) {
 // Returns { nicheProfile, nicheAnswers, icpConfig, advisorProfile, assignedLeads }
 async function bootstrapUserData(uid) {
   if (!uid) return { nicheProfile: null, nicheAnswers: {}, icpConfig: null, advisorProfile: null, assignedLeads: [] };
+
+  // ── Load assigned leads FIRST, independently — this must never be discarded by
+  // an unrelated failure (e.g. fetchAdvisorLeadCount PERMISSION_DENIED on new accounts).
+  // Each sub-query has its own try/catch so one failure cannot poison the whole bootstrap.
+  let assignedLeads = [];
   try {
-    const [profileSnap, answersSnap, icpSnap, apSnap, assignedLeads, _count] = await Promise.all([
-      _userDoc(uid, 'nicheProfile').get(),
-      _userDoc(uid, 'nicheAnswers').get(),
-      _userDoc(uid, 'icpConfig').get(),
-      _userDoc(uid, 'advisorProfile').get(),
-      loadAssignedLeadsFromFirestore(uid),   // ← Phase B: live leads
-      fetchAdvisorLeadCount(uid),           // ← await count so KPI is correct on first render
-    ]);
-    return {
-      nicheProfile:   profileSnap.exists  ? profileSnap.data()              : null,
-      nicheAnswers:   answersSnap.exists  ? (answersSnap.data().answers||{}) : {},
-      icpConfig:      icpSnap.exists      ? icpSnap.data()                   : null,
-      advisorProfile: apSnap.exists       ? apSnap.data()                    : null,
-      assignedLeads,                         // array of PROSPECTS-schema objects
-    };
+    assignedLeads = await loadAssignedLeadsFromFirestore(uid);
+    console.info(`[db.js] bootstrapUserData: ${assignedLeads.length} assigned leads loaded`);
   } catch(e) {
-    console.warn('[db.js] bootstrapUserData failed — using localStorage fallback:', e);
-    return { nicheProfile: null, nicheAnswers: {}, icpConfig: null, advisorProfile: null, assignedLeads: [] };
+    console.error('[db.js] bootstrapUserData: loadAssignedLeads threw (returning empty):', e.message);
   }
+
+  // Load user profile sub-docs — failures are non-fatal
+  let nicheProfile = null, nicheAnswers = {}, icpConfig = null, advisorProfile = null;
+  try {
+    const [profileSnap, answersSnap, icpSnap, apSnap] = await Promise.all([
+      _userDoc(uid, 'nicheProfile').get().catch(() => ({ exists: false })),
+      _userDoc(uid, 'nicheAnswers').get().catch(() => ({ exists: false })),
+      _userDoc(uid, 'icpConfig').get().catch(() => ({ exists: false })),
+      _userDoc(uid, 'advisorProfile').get().catch(() => ({ exists: false })),
+    ]);
+    nicheProfile   = profileSnap.exists  ? profileSnap.data()              : null;
+    nicheAnswers   = answersSnap.exists  ? (answersSnap.data().answers||{}) : {};
+    icpConfig      = icpSnap.exists      ? icpSnap.data()                   : null;
+    advisorProfile = apSnap.exists       ? apSnap.data()                    : null;
+  } catch(e) {
+    console.warn('[db.js] bootstrapUserData: user sub-docs failed (non-fatal):', e.message);
+  }
+
+  // fetchAdvisorLeadCount fires non-blocking — count KPI is nice-to-have, never blocks leads
+  try { fetchAdvisorLeadCount(uid).catch(() => {}); } catch(e) {}
+
+  return { nicheProfile, nicheAnswers, icpConfig, advisorProfile, assignedLeads };
 }
+
 
 
 

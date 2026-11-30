@@ -3,9 +3,14 @@
 // =====================================
 
 // ===== THEME (init before anything renders) =====
+// Apply immediately so there is no flash on hard reload.
+// The <html data-theme="dark"> attr in index.html is the safe default;
+// this IIFE overwrites it with the user's saved preference as soon as
+// the script executes — before any paint.
 (function initTheme() {
-  const saved = localStorage.getItem('aumTheme') || 'dark';
-  document.documentElement.dataset.theme = saved;
+  const saved = localStorage.getItem('aumTheme');
+  // Only override if the user has explicitly saved a preference.
+  if (saved) document.documentElement.dataset.theme = saved;
 })();
 
 function toggleTheme() {
@@ -997,8 +1002,27 @@ window.viewEdInCC = function(situationId) {
 
 function filterProspects(q) {
   const rows = document.querySelectorAll('#scoreboard-body tr');
-  const lq = q.toLowerCase();
-  rows.forEach(row=>{ row.style.display = row.textContent.toLowerCase().includes(lq)?'':'none'; });
+  const lq   = q.toLowerCase().trim();
+  let   visibleCount = 0;
+  rows.forEach(row => {
+    const match = !lq || row.textContent.toLowerCase().includes(lq);
+    row.style.display = match ? '' : 'none';
+    if (match) visibleCount++;
+  });
+  // ── Update pagination footer to reflect search results ──
+  const subtitleEl = document.querySelector('.page-subtitle');
+  if (subtitleEl && lq) {
+    subtitleEl.textContent = `${visibleCount} result${visibleCount !== 1 ? 's' : ''} for "${q}"`;
+  } else if (subtitleEl && !lq) {
+    // Restore original subtitle when search is cleared
+    const total     = PROSPECTS.filter(isReady).length;
+    const pageSize  = window.SB_PAGE_SIZE || 200;
+    const totalPgs  = Math.max(1, Math.ceil(total / pageSize));
+    const pg        = window._scoreboardPage || 1;
+    const start     = (pg - 1) * pageSize + 1;
+    const end       = Math.min(pg * pageSize, total);
+    subtitleEl.textContent = `${total} action-ready leads \u00b7 Page ${pg} of ${totalPgs} \u00b7 showing ${start}\u2013${end}`;
+  }
 }
 
 // ===== PROSPECT STATUS UPDATE =====
@@ -1016,11 +1040,12 @@ function setProspectStatus(id, newStatus) {
   p.status       = newStatus;
   p.lastActivity = 'Just now';
 
-  // 2 — Persist to localStorage (demo prospects)
+  // 2 — Persist to localStorage using UID-scoped key (prevents cross-session pollution)
   try {
-    const cache = JSON.parse(localStorage.getItem('aum_prospect_statuses') || '{}');
+    const cacheKey = _statusCacheKey();
+    const cache = JSON.parse(localStorage.getItem(cacheKey) || '{}');
     cache[id] = { status: newStatus, updatedAt: new Date().toISOString() };
-    localStorage.setItem('aum_prospect_statuses', JSON.stringify(cache));
+    localStorage.setItem(cacheKey, JSON.stringify(cache));
   } catch(e) {}
 
   // 3 — Firestore write-back (non-blocking, routed to correct collection)
@@ -1055,10 +1080,20 @@ function setProspectStatus(id, newStatus) {
   showToast(`${icons[newStatus] || '↗'} ${p.firstName} moved to ${newStatus}`, '✅');
 }
 
+// Returns the UID-scoped localStorage key for prospect status overrides.
+// Scoping by UID prevents one advisor's test session from polluting another's
+// board, and prevents stale demo-session statuses from bleeding into production.
+function _statusCacheKey() {
+  const uid = (typeof currentUID !== 'undefined' && currentUID) ? currentUID : 'default';
+  return `aum_prospect_statuses_${uid}`;
+}
+
 // Restores status overrides from localStorage on app boot (called from initWithUserData)
 function _restoreStatusCache() {
   try {
-    const cache = JSON.parse(localStorage.getItem('aum_prospect_statuses') || '{}');
+    // ── Use UID-scoped key so cross-session contamination is impossible ──
+    const key   = _statusCacheKey();
+    const cache = JSON.parse(localStorage.getItem(key) || '{}');
     Object.entries(cache).forEach(([id, data]) => {
       const p = PROSPECTS.find(x => x.id === id);
       if (p && data.status) { p.status = data.status; }

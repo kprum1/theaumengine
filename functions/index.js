@@ -956,26 +956,72 @@ exports.sendDailyDigest = onSchedule('0 12 * * *', async (event) => {
 const { onCall } = require('firebase-functions/v2/https');
 
 exports.getLeadsByIds = onCall({ enforceAppCheck: false }, async (req) => {
-  // Auth guard — onCall enforces this, but be explicit
   if (!req.auth) {
     throw new functions.https.HttpsError('unauthenticated', 'Authentication required.');
   }
 
   const callerUid   = req.auth.uid;
   const callerEmail = req.auth.token.email || '';
-  const isOperator  = callerEmail === 'kosal@fin-tegration.com';
+  const isOperator  = ['kosal@fin-tegration.com', 'kprum1@gmail.com'].includes(callerEmail.toLowerCase());
 
-  const { ids } = req.data;
-  if (!Array.isArray(ids) || ids.length === 0) {
-    return { leads: [] };
+  const { ids, advisorMode } = req.data;
+
+  // ── ADVISOR MODE: no ids needed — CF loads everything server-side ──────
+  // Called with { advisorMode: true } from db.js Step 1+2 combined.
+  // Admin SDK bypasses ALL Firestore rules and index requirements.
+  // This is the reliable path for all non-operator advisors.
+  if (advisorMode || !Array.isArray(ids) || ids.length === 0) {
+    const uid = callerUid; // always scoped to the authenticated caller
+
+    // Step A: get all active assignments for this advisor (Admin SDK — no rules/indexes needed)
+    const assignSnap = await db.collection('lead_assignments')
+      .where('ownerUid', '==', uid)
+      .where('ownershipStatus', 'in', ['active', 'pending'])
+      .limit(1000)
+      .get();
+
+    if (assignSnap.empty) {
+      return { leads: [], assignments: [], advisorMode: true, count: 0 };
+    }
+
+    // Build assignment map: masterLeadId → assignment doc
+    const assignments = [];
+    const masterLeadIds = [];
+    assignSnap.docs.forEach(d => {
+      const a = { assignmentId: d.id, ...d.data() };
+      assignments.push(a);
+      if (a.masterLeadId) masterLeadIds.push(a.masterLeadId);
+    });
+
+    // Step B: fetch all master_leads in parallel (Admin SDK — no rules)
+    const CHUNK = 200;
+    const chunks = [];
+    for (let i = 0; i < masterLeadIds.length; i += CHUNK) chunks.push(masterLeadIds.slice(i, i + CHUNK));
+
+    const allLeads = {};
+    for (const chunk of chunks) {
+      const fetches = chunk.map(id =>
+        db.collection('master_leads').doc(id).get()
+          .then(snap => snap.exists ? { id: snap.id, ...snap.data() } : null)
+          .catch(() => null)
+      );
+      const results = await Promise.all(fetches);
+      results.filter(Boolean).forEach(l => { allLeads[l.id] = l; });
+    }
+
+    return {
+      leads:       Object.values(allLeads),
+      assignments: assignments,
+      advisorMode: true,
+      count:       assignSnap.size,
+    };
   }
 
-  // Cap batch size — prevents abuse / runaway reads
+  // ── STANDARD MODE: caller provides specific IDs ────────────────────────
   const MAX_IDS = 200;
   const safeIds = ids.slice(0, MAX_IDS);
 
-  // ── Operator fast path ──────────────────────────────────────
-  // Operator gets all requested docs without assignment check.
+  // Operator fast path
   if (isOperator) {
     const fetches = safeIds.map(id =>
       db.collection('master_leads').doc(id).get()
@@ -986,9 +1032,7 @@ exports.getLeadsByIds = onCall({ enforceAppCheck: false }, async (req) => {
     return { leads: results.filter(Boolean), operator: true };
   }
 
-  // ── Advisor path ────────────────────────────────────────────
-  // Build set of masterLeadIds this advisor is authorized to see.
-  // We query lead_assignments once (up to 500 active), then filter.
+  // Advisor standard path — verify ownership
   const assignSnap = await db.collection('lead_assignments')
     .where('ownerUid', '==', callerUid)
     .where('ownershipStatus', 'in', ['active', 'pending'])
@@ -999,12 +1043,8 @@ exports.getLeadsByIds = onCall({ enforceAppCheck: false }, async (req) => {
     assignSnap.docs.map(d => d.data().masterLeadId).filter(Boolean)
   );
 
-  // Only fetch IDs the advisor is authorized for
   const authorizedRequested = safeIds.filter(id => authorizedIds.has(id));
-
-  if (authorizedRequested.length === 0) {
-    return { leads: [] };
-  }
+  if (authorizedRequested.length === 0) return { leads: [] };
 
   const fetches = authorizedRequested.map(id =>
     db.collection('master_leads').doc(id).get()
@@ -1015,6 +1055,7 @@ exports.getLeadsByIds = onCall({ enforceAppCheck: false }, async (req) => {
   const results = await Promise.all(fetches);
   return { leads: results.filter(Boolean) };
 });
+
 
 
 // ============================================================

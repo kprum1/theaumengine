@@ -52,7 +52,7 @@ function _resetAuthButtons() {
 
 // ===== FIREBASE CONFIG =====
 const firebaseConfig = {
-  apiKey: "AIzaSyAc7Gb9CUQ9OirXUe8AEFh2b7F9m_Mn8Sg",
+  apiKey: "AIzaSyAiPqKpbvTSPbIsCiQ98nQ2hFbMrcZG1r8",
   authDomain: "theaumengine.firebaseapp.com",
   projectId: "theaumengine",
   storageBucket: "theaumengine.firebasestorage.app",
@@ -151,7 +151,7 @@ auth.onAuthStateChanged(async (user) => {
     // have a pending payment record in advisor_pool_pending (Stripe flow).
     // This runs before showing the app shell — unauthorized users never see
     // the cockpit, just a clean "not provisioned yet" message.
-    const isOp = user.email === 'kosal@fin-tegration.com';
+    const isOp = ['kosal@fin-tegration.com', 'kprum1@gmail.com'].includes((user.email || '').toLowerCase());
     if (!isOp) {
       try {
         // ── Check 1: Already in advisor_pool (existing advisors) ─────────

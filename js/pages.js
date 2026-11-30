@@ -4,7 +4,14 @@
 
 function pageCommandCenter() {
   // Top-8 uses only action-ready leads for the advisor queue
-  const isReady = p => !!(p.firstName && p.lastName && p.phone && p.phone.trim() && p.propertyAddress);
+  // Action-ready: name + any contact method (phone OR email OR LinkedIn).
+  // propertyAddress is NOT required — professional niches (physicians, execs, business owners)
+  // never have a home address in the master_leads schema.
+  const isReady = p => !!(p.firstName && p.lastName && (
+    (p.phone && (typeof p.phone === 'string' ? p.phone.trim() : p.phone)) ||
+    (p.email && (typeof p.email === 'string' ? p.email.trim() : p.email)) ||
+    !!(p.linkedInUrl || p.linkedin)
+  ));
   const top = [...PROSPECTS].filter(isReady).sort((a,b)=>b.priorityScore-a.priorityScore).slice(0,8);
   const M = computeMetrics();
   const NM = computeNicheMetrics();
@@ -381,7 +388,7 @@ function pageProspectMine() {
             // Using pipeline_stats here caused advisors to see "1,188 physicians" on the card
             // but only 3 when they clicked Load (C48 bug fix).
             // Exception: operators get the global breakdown since they can see all leads.
-            const isOp = window._currentUser?.email === 'kosal@fin-tegration.com';
+            const isOp = ['kosal@fin-tegration.com', 'kprum1@gmail.com'].includes((window._currentUser?.email || '').toLowerCase());
             const breakdown = isOp ? (window._firestoreNicheBreakdown || null) : null;
             const nicheList = typeof NICHES !== 'undefined' ? NICHES : [];
 
@@ -451,10 +458,15 @@ function sbSortBy(col) {
 }
 
 function pageLeadScoreboard() {
-  // A lead is 'ready' when it has at minimum: name + phone + address.
-  // Email is excluded from the gate since NPI leads don't have emails yet.
-  // Incomplete leads sit in 'Needs Data' until enrichment fills the gaps.
-  const isReady = p => !!(p.firstName && p.lastName && p.phone && p.phone.trim() && p.propertyAddress);
+  // Action-ready: name + any contact method (phone OR email OR LinkedIn).
+  // propertyAddress removed from gate — professional niches (physicians, execs, law partners,
+  // business owners, HENRYs, etc.) never have a home address in the master_leads schema.
+  // Incomplete leads sit in 'Needs Data' until enrichment adds at least one contact field.
+  const isReady = p => !!(p.firstName && p.lastName && (
+    (p.phone && (typeof p.phone === 'string' ? p.phone.trim() : p.phone)) ||
+    (p.email && (typeof p.email === 'string' ? p.email.trim() : p.email)) ||
+    !!(p.linkedInUrl || p.linkedin)
+  ));
 
   // _cohortView = true when navigating from Prospect Mine "Load →" button.
   // In cohort mode we show ALL leads in the niche so advisors can see their
@@ -976,7 +988,33 @@ function pageNurtureBooking() {
 }
 
 function pageMeetingPrep() {
-  const p = activeMeetingProspect || PROSPECTS.find(x=>x.status==='Booked') || PROSPECTS[0];
+  const upcoming = PROSPECTS.filter(x=>['Booked','Meeting Requested'].includes(x.status));
+  // Only show a dossier if there is an active meeting selection OR a booked lead.
+  // NEVER fall back to PROSPECTS[0] — that created a confusing state where a full
+  // dossier rendered even with 0 booked meetings.
+  const p = activeMeetingProspect && ['Booked','Meeting Requested'].includes(activeMeetingProspect.status)
+    ? activeMeetingProspect
+    : PROSPECTS.find(x=>['Booked','Meeting Requested'].includes(x.status)) || null;
+  if (!p && upcoming.length === 0) return `
+  <div class="page-header">
+    <div class="page-header-left"><div class="page-title">Meeting Prep</div>
+      <div class="page-subtitle">AI-generated pre-meeting dossier — show up sharp</div></div>
+  </div>
+  <div class="section">
+    <div class="empty-state" style="max-width:480px;margin:40px auto">
+      <div class="empty-state-icon">📅</div>
+      <div class="empty-state-title">No meetings booked yet</div>
+      <div class="empty-state-sub" style="line-height:1.8">
+        Once you move a prospect to <strong>Meeting Requested</strong> or <strong>Booked</strong>
+        in Nurture &amp; Booking, their pre-meeting dossier will appear here —
+        complete with discovery questions, planning gaps, and context to walk in sharp.
+      </div>
+      <div style="display:flex;gap:10px;justify-content:center;margin-top:20px">
+        <button class="btn btn-primary" onclick="navigate('nurture-booking')">→ Open Nurture &amp; Booking</button>
+        <button class="btn btn-secondary" onclick="navigate('lead-scoreboard')">View Lead Scoreboard</button>
+      </div>
+    </div>
+  </div>`;
   if (!p) return `<div class="empty-state"><div class="empty-state-icon">📅</div><div class="empty-state-title">No prospects loaded yet</div><div class="empty-state-sub">Your pipeline is hydrating — come back in a moment.</div></div>`;
 
   const signals       = (p.signals && typeof p.signals === 'object' && !Array.isArray(p.signals)) ? p.signals : {};
@@ -990,7 +1028,8 @@ function pageMeetingPrep() {
   const reason0       = reasonCodes[0]        || 'High-priority prospect matching your niche criteria';
   const priorityScore = p.priorityScore       || 72;
   const savedNote     = NOTES_STORE[p.id]     || '';
-  const upcoming      = PROSPECTS.filter(x=>['Booked','Meeting Requested'].includes(x.status));
+  // upcoming is already defined at function top — no redeclaration needed
+
 
   const upcomingHTML = upcoming.map(x => {
     const xSig  = (x.signals && typeof x.signals === 'object') ? x.signals : {};
@@ -1191,7 +1230,7 @@ function pageNicheMapping() {
 
   // stage: 0=macro, 1=preview, 2=meso, 3=micro, 4=results
   const stageConfigs = [
-    { qs: macroQs,  title: 'Macro Scan',        sub: '8 broad questions to establish your baseline.', pct: 20  },
+    { qs: macroQs,  title: 'Macro Scan',        sub: `${macroQs.length} broad questions to establish your baseline.`, pct: 20  },
     { qs: [],       title: 'Quick Preview',      sub: 'Your early niche read — based on 8 questions.', pct: 40  },
     { qs: mesoQs,   title: 'Cluster Refinement', sub: 'Adaptive questions narrowing your top niche clusters.', pct: 60  },
     { qs: microQs,  title: 'Niche Deep Dive',    sub: 'Final calibration — precision questions for your top candidates.', pct: 80  },
@@ -1460,7 +1499,7 @@ function pageNicheMapping() {
       <div class="wizard-stage">
         <div class="wizard-stage-header">
           <div class="wizard-stage-title">Stage 1 of 3 — Macro Scan</div>
-          <div class="wizard-stage-sub">8 broad questions that calibrate your baseline across all 12 niches. The engine uses these to build your personalised path for Stages 2 and 3.</div>
+          <div class="wizard-stage-sub">${macroQs.length} broad questions that calibrate your baseline across all 12 niches. The engine uses these to build your personalised path for Stages 2 and 3.</div>
         </div>
         ${macroQs.map((q, i) => renderQuestion(q, i, macroQs.length)).join('')}
         <div class="wizard-nav">
@@ -1549,7 +1588,7 @@ function pageSettings() {
             <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:5px">
               <label class="form-label" style="margin-bottom:0">Messaging Angle</label>
               <span id="icp-message-count" style="font-size:10.5px;color:var(--text-muted);font-variant-numeric:tabular-nums">
-                ${(cfg.messagingAngle||'').length} / 150 chars
+                ${(cfg.messagingAngle||'').length} / 150 recommended
               </span>
             </div>
             <textarea class="form-textarea" id="icp-message"
@@ -1558,15 +1597,16 @@ function pageSettings() {
                 const len = el.value.length;
                 const counter = document.getElementById('icp-message-count');
                 if (counter) {
-                  counter.textContent = len + ' / 150 chars';
+                  counter.textContent = len + (len > 150 ? ' / 150 — consider shortening' : ' / 150 recommended');
                   counter.style.color = len > 300 ? 'var(--rose)' : len > 150 ? 'var(--amber)' : 'var(--text-muted)';
                 }
               })(this)"
             >${cfg.messagingAngle}</textarea>
             <div style="font-size:10.5px;color:var(--text-muted);margin-top:5px;line-height:1.5">
-              💡 Keep it under 150 chars — this drives your AI-generated outreach subject lines and opening hooks. One clear pain point or opportunity works best.
+              💡 Aim for under 150 chars — this drives your AI-generated outreach subject lines and opening hooks. Shorter = sharper. One clear pain point or opportunity works best.
             </div>
           </div>
+
         </div>
 
         <div class="section-header" style="margin-top:20px"><div class="section-title"><div class="section-title-dot"></div>Advisor Routing Profile &nbsp;<span style="font-size:10px;color:var(--text-secondary);font-weight:600;letter-spacing:0.04em;background:rgba(96,165,250,0.1);padding:2px 8px;border-radius:20px" title="This profile tells the AUM Engine which leads to route to you based on your niche, geography, licensing, and capacity.">Lead Routing Config</span></div></div>
@@ -1675,7 +1715,7 @@ window._edIntakeInitialized = false;
 function pageClientIntake() {
   // ── ROLE GATE: Operator-only (same pattern as pageSentinelDashboard) ──
   const _ciEmail = window._currentUser?.email || '';
-  const _ciIsOp  = _ciEmail === 'kosal@fin-tegration.com'
+  const _ciIsOp  = ['kosal@fin-tegration.com', 'kprum1@gmail.com'].includes(_ciEmail.toLowerCase())
                 || window._advisorProfile?.role === 'operator'
                 || window._advisorProfile?.isOperator === true;
   if (!_ciIsOp) {
@@ -2095,7 +2135,7 @@ function pagePrivacyPolicy() {
 function pageSentinelDashboard() {
   // Operator check — kosal@fin-tegration.com or admin flag in profile
   const userEmail = window._currentUser?.email || '';
-  const isOp = userEmail === 'kosal@fin-tegration.com'
+  const isOp = ['kosal@fin-tegration.com', 'kprum1@gmail.com'].includes(userEmail.toLowerCase())
              || window._advisorProfile?.role === 'operator'
              || window._advisorProfile?.isOperator === true;
   if (!isOp) {

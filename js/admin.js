@@ -4,7 +4,7 @@
 // Visible ONLY when logged in as operator
 // ==========================================
 
-const OPERATOR_EMAIL = 'kosal@fin-tegration.com';
+const OPERATOR_EMAILS = ['kosal@fin-tegration.com', 'kprum1@gmail.com'];
 
 // ── Presence Config ────────────────────────────────────────────────────────
 const PRESENCE_HEARTBEAT_MS = 90_000;   // update lastSeen every 90 seconds
@@ -95,7 +95,7 @@ async function updatePresencePage(uid, page) {
 
 // ── Is Operator? ──────────────────────────────────────────────────────────
 function isOperator(user) {
-  return user && user.email === OPERATOR_EMAIL;
+  return user && OPERATOR_EMAILS.includes((user.email || '').toLowerCase());
 }
 
 // ── Load All Presence (operator only) ────────────────────────────────────
@@ -284,6 +284,14 @@ async function renderAdminDashboard() {
   if (statToday)  statToday.textContent  = todayN;
   if (countEl)    countEl.textContent    = `${onlineN} online`;
 
+  // Load funnel + outcomes + master leads + governance flags + advisors in parallel
+  // (must run even when sessions is empty so panels don't stay stuck on "Loading…")
+  renderAdminKPIs();
+  renderAdminOutcomes();
+  renderMasterLeadsPool();
+  renderGovernanceFlags();
+  renderAdvisorManagement();
+
   if (!sessions.length) {
     tableEl.innerHTML = `<div class="empty-state"><div class="empty-state-icon">📡</div><div class="empty-state-title">No sessions found</div><div class="empty-state-sub">Advisors will appear here once they log in.</div></div>`;
     return;
@@ -336,13 +344,6 @@ async function renderAdminDashboard() {
       renderAdminDashboard();
     }
   }, 30_000);
-
-  // Load funnel + outcomes + master leads + governance flags + advisors in parallel
-  renderAdminKPIs();
-  renderAdminOutcomes();
-  renderMasterLeadsPool();
-  renderGovernanceFlags();
-  renderAdvisorManagement();
 }
 
 // ── Advisor Management Panel ───────────────────────────────────────────────

@@ -567,9 +567,14 @@ function computeMetrics() {
   const engaged   = PROSPECTS.filter(p => ['Engaged','Meeting Requested','Booked'].includes(p.status)).length;
   const dead      = PROSPECTS.filter(p => p.status === 'Dead').length;
 
-  // Action-ready = name + phone + address all present
+  // Action-ready = name + any contact method (phone OR email OR LinkedIn)
+  // propertyAddress NOT required — professional niches never have a home address.
   const readyCount     = PROSPECTS.filter(p =>
-    !!(p.firstName && p.lastName && p.phone && p.phone.trim() && p.propertyAddress)
+    !!(p.firstName && p.lastName && (
+      (p.phone && (typeof p.phone === 'string' ? p.phone.trim() : p.phone)) ||
+      (p.email && (typeof p.email === 'string' ? p.email.trim() : p.email)) ||
+      !!(p.linkedInUrl || p.linkedin)
+    ))
   ).length;
   // Enriched = has verified phone (NPI/PDL)
   const enrichedCount  = PROSPECTS.filter(p => p.phone && p.phone.trim()).length;
