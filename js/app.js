@@ -165,13 +165,91 @@ function initWithUserData(data) {
 }
 
 // ===== ROUTER =====
+function toggleWeeklyCommitment(key, checked) {
+  try {
+    const state = JSON.parse(localStorage.getItem('aumWeeklyCommitments') || '{}');
+    state[key] = !!checked;
+    localStorage.setItem('aumWeeklyCommitments', JSON.stringify(state));
+    if (currentPage === 'command-center') renderPage();
+  } catch (e) {}
+}
+
+const WHOLESALER_STAGES = [
+  'Target Advisor / Firm',
+  'Relationship Opened',
+  'Meeting Set',
+  'Products Discussed',
+  'Products Sold',
+];
+
+function _loadWholesalerPipeline() {
+  try {
+    const raw = localStorage.getItem('aumWholesalerPipeline');
+    if (raw) return JSON.parse(raw);
+  } catch (e) {}
+  return [
+    { id: 'w1', advisor: 'Sample: Midwest Independent Team', channel: 'Wholesaler Intro', stage: 'Meeting Set', products: 'Tax-Managed SMA + Direct Indexing', notes: 'Pilot kickoff scheduled', isSample: true },
+    { id: 'w2', advisor: 'Sample: Pacific Wealth Partners', channel: 'Recruiter Placement', stage: 'Products Discussed', products: 'Fixed Income Ladder + Alts', notes: 'Reviewing fee & transition fit', isSample: true },
+  ];
+}
+
+function _saveWholesalerPipeline(list) {
+  try { localStorage.setItem('aumWholesalerPipeline', JSON.stringify(list)); } catch (e) {}
+}
+
+function addWholesalerDeal() {
+  const adv = (document.getElementById('ws-advisor')?.value || '').trim();
+  if (!adv) { showToast('Enter an advisor or firm name', '⚠️'); return; }
+  const channel  = document.getElementById('ws-channel')?.value  || 'Direct Relationship';
+  const stage    = document.getElementById('ws-stage')?.value    || WHOLESALER_STAGES[0];
+  const products = (document.getElementById('ws-products')?.value || '').trim() || 'TBD';
+  const notes    = (document.getElementById('ws-notes')?.value    || '').trim();
+  const list = _loadWholesalerPipeline();
+  list.unshift({ id: 'w' + Date.now(), advisor: adv, channel, stage, products, notes, isSample: false });
+  _saveWholesalerPipeline(list);
+  showToast('Relationship added to Wholesaler Pipeline', '✅');
+  renderPage();
+}
+
+function advanceWholesalerStage(id) {
+  const list = _loadWholesalerPipeline();
+  const item = list.find(x => x.id === id);
+  if (!item) return;
+  const idx = WHOLESALER_STAGES.indexOf(item.stage);
+  if (idx >= 0 && idx < WHOLESALER_STAGES.length - 1) {
+    item.stage = WHOLESALER_STAGES[idx + 1];
+    _saveWholesalerPipeline(list);
+    showToast(`Moved to ${item.stage}`, '📈');
+    renderPage();
+  }
+}
+
+function removeWholesalerDeal(id) {
+  const list = _loadWholesalerPipeline().filter(x => x.id !== id);
+  _saveWholesalerPipeline(list);
+  renderPage();
+}
+
+function toggleMobileSidebar(force) {
+  const sb = document.getElementById('sidebar');
+  const bd = document.getElementById('mobile-sidebar-backdrop');
+  if (!sb) return;
+  const open = typeof force === 'boolean' ? force : !sb.classList.contains('mobile-open');
+  sb.classList.toggle('mobile-open', open);
+  if (bd) bd.classList.toggle('is-open', open);
+}
+
 function navigate(page) {
   currentPage = page;
+  toggleMobileSidebar(false);
   // Check if any snoozed leads have expired — auto-promote them back to New
   if (typeof _checkSnoozedLeads === 'function') _checkSnoozedLeads();
   document.querySelectorAll('.nav-item').forEach(n=>n.classList.remove('active'));
   const el = document.getElementById('nav-'+page);
   if (el) el.classList.add('active');
+  document.querySelectorAll('.mobile-tab-btn').forEach(b => {
+    b.classList.toggle('active', b.getAttribute('data-mpage') === page);
+  });
 
   // Reset ED intake state when leaving the intake flow
   if (!['ed-disclosure','ed-intake','client-intake'].includes(page)) {
@@ -223,6 +301,7 @@ function renderPage() {
     'nurture-booking': pageNurtureBooking,
     'meeting-prep'   : pageMeetingPrep,
     'manager-console': pageManagerConsole,
+    'wholesaler-pipeline': typeof pageWholesalerPipeline === 'function' ? pageWholesalerPipeline : pageCommandCenter,
     'settings'       : pageSettings,
     'admin-dashboard': typeof pageAdminDashboard === 'function' ? pageAdminDashboard : pageCommandCenter,
     // ── CLIENT INTELLIGENCE (ED/Al) ───────────────────────────────
@@ -1015,7 +1094,7 @@ function filterProspects(q) {
     subtitleEl.textContent = `${visibleCount} result${visibleCount !== 1 ? 's' : ''} for "${q}"`;
   } else if (subtitleEl && !lq) {
     // Restore original subtitle when search is cleared
-    const total     = PROSPECTS.filter(isReady).length;
+    const total     = PROSPECTS.filter(isProspectReady).length;
     const pageSize  = window.SB_PAGE_SIZE || 200;
     const totalPgs  = Math.max(1, Math.ceil(total / pageSize));
     const pg        = window._scoreboardPage || 1;
@@ -1823,22 +1902,25 @@ function openDrawer(id) {
   ${(() => {
     // Pull contact from prospect fields first, then fall back to enrichment layer
     const enr       = getEnrichment(p.id) || {};
-    const email     = p.email     || enr.personalEmail || '';
-    const phone     = p.phone     || enr.personalPhone || '';
+    const contact   = typeof getProspectContact === 'function' ? getProspectContact(p) : { email: p.email || enr.personalEmail || '', phone: p.phone || enr.personalPhone || '', rawEmail: '', rawPhone: '', isEmailMasked: false, isPhoneMasked: false, linkedin: '' };
+    const email     = contact.email;
+    const phone     = contact.phone;
+    const rawEmail  = contact.rawEmail || email;
+    const rawPhone  = contact.rawPhone || phone;
     // Normalize LinkedIn URL — stored values may lack the protocol prefix
-    const _liRaw    = p.linkedInUrl || p.linkedin || '';
+    const _liRaw    = contact.linkedin || p.linkedInUrl || p.linkedin || '';
     const linkedin  = _liRaw ? ((/^https?:\/\//i.test(_liRaw)) ? _liRaw : 'https://' + _liRaw.replace(/^\/+/, '')) : '';
     const linkedinDisplay = linkedin.replace(/^https?:\/\//i, '');
-    const hasAny    = email || phone || linkedin;
+    const hasAny    = rawEmail || rawPhone || linkedin;
 
     if (!hasAny) return `
   <div class="drawer-section">
     <div class="drawer-section-title" style="display:flex;align-items:center;justify-content:space-between">
       Contact Info
-      <span style="font-size:10px;font-weight:500;color:var(--text-muted);font-style:italic">Awaiting enrichment</span>
+      <span style="font-size:10px;font-weight:500;color:var(--text-muted);font-style:italic">Research in progress</span>
     </div>
     <div style="font-size:11px;color:var(--text-muted);padding:4px 0">
-      Email, phone, and LinkedIn will appear here once the lead is enriched via Apollo or PDL.
+      Verified email, phone, and LinkedIn details appear here automatically once research completes.
     </div>
   </div>`;
     return `
@@ -1848,29 +1930,31 @@ function openDrawer(id) {
       ${enr.contactConfidence ? `<span class="enrich-badge enrich-conf-${enr.contactConfidence}" style="font-size:10px">${enr.contactConfidence} confidence</span>` : ''}
     </div>
     <div style="display:flex;flex-direction:column;gap:7px">
-      ${email ? `
+      ${rawEmail ? `
       <div style="display:flex;align-items:center;gap:8px;background:var(--bg-elevated);border-radius:8px;padding:8px 10px">
         <span style="font-size:13px;flex-shrink:0">📧</span>
-        <span style="font-size:11.5px;font-family:'JetBrains Mono',monospace;color:var(--text-secondary);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${email}</span>
+        <span style="font-size:11.5px;font-family:'JetBrains Mono',monospace;color:var(--text-secondary);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${rawEmail}</span>
+        ${contact.isEmailMasked ? `<span style="font-size:10px;color:var(--amber);flex-shrink:0">Unverified</span>` : `
         <button onclick="navigator.clipboard?.writeText('${email.replace(/'/g,"\\'")}').then(()=>showToast('Email copied','📋'))"
           style="background:none;border:1px solid var(--border-default);border-radius:6px;padding:3px 8px;font-size:10px;color:var(--text-muted);cursor:pointer;flex-shrink:0;font-family:inherit">
           Copy
         </button>
         <a href="mailto:${email}" style="background:none;border:1px solid var(--blue);border-radius:6px;padding:3px 8px;font-size:10px;color:var(--blue);cursor:pointer;flex-shrink:0;text-decoration:none">
           Open
-        </a>
+        </a>`}
       </div>` : ''}
-      ${phone ? `
+      ${rawPhone ? `
       <div style="display:flex;align-items:center;gap:8px;background:var(--bg-elevated);border-radius:8px;padding:8px 10px">
         <span style="font-size:13px;flex-shrink:0">📞</span>
-        <span style="font-size:11.5px;font-family:'JetBrains Mono',monospace;color:var(--text-secondary);flex:1">${phone}</span>
+        <span style="font-size:11.5px;font-family:'JetBrains Mono',monospace;color:var(--text-secondary);flex:1">${rawPhone}</span>
+        ${contact.isPhoneMasked ? `<span style="font-size:10px;color:var(--amber);flex-shrink:0">Masked — verifying</span>` : `
         <button onclick="navigator.clipboard?.writeText('${phone.replace(/'/g,"\\'")}').then(()=>showToast('Phone copied','📋'))"
           style="background:none;border:1px solid var(--border-default);border-radius:6px;padding:3px 8px;font-size:10px;color:var(--text-muted);cursor:pointer;flex-shrink:0;font-family:inherit">
           Copy
         </button>
         <a href="tel:${phone.replace(/\s/g,'')}" style="background:none;border:1px solid var(--blue);border-radius:6px;padding:3px 8px;font-size:10px;color:var(--blue);cursor:pointer;flex-shrink:0;text-decoration:none">
           Call
-        </a>
+        </a>`}
       </div>` : ''}
       ${linkedin ? `
       <div style="display:flex;align-items:center;gap:8px;background:var(--bg-elevated);border-radius:8px;padding:8px 10px">
@@ -1930,16 +2014,17 @@ function buildEnrichmentPanel(prospectId) {
   const sigs = getEnrichmentSignals(e);
 
   if (!e) {
+    const isOp = typeof window._isOperatorRole === 'function' ? window._isOperatorRole() : false;
     return `
     <div class="enrich-panel enrich-pending">
       <div style="display:flex;align-items:center;gap:10px">
         <span style="font-size:22px">🔬</span>
         <div>
-          <div style="font-size:12px;font-weight:700;color:var(--text-primary)">No enrichment data yet</div>
-          <div style="font-size:11px;color:var(--text-muted);margin-top:2px">Import enrichment CSV or connect Windfall · Crunchbase · ContactOut</div>
+          <div style="font-size:12px;font-weight:700;color:var(--text-primary)">Research in progress</div>
+          <div style="font-size:11px;color:var(--text-muted);margin-top:2px">Verified wealth &amp; contact intelligence appears here automatically.</div>
         </div>
       </div>
-      <button class="btn btn-secondary" style="width:100%;font-size:11.5px;margin-top:12px" onclick="triggerEnrichmentImport()">⬆ Import Enrichment CSV</button>
+      ${isOp ? `<button class="btn btn-secondary" style="width:100%;font-size:11.5px;margin-top:12px" onclick="triggerEnrichmentImport()">⬆ Import Enrichment CSV</button>` : ''}
     </div>`;
   }
 

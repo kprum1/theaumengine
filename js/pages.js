@@ -3,18 +3,13 @@
 // =====================================
 
 function pageCommandCenter() {
-  // Top-8 uses only action-ready leads for the advisor queue
-  // Action-ready: name + any contact method (phone OR email OR LinkedIn).
-  // propertyAddress is NOT required — professional niches (physicians, execs, business owners)
-  // never have a home address in the master_leads schema.
-  const isReady = p => !!(p.firstName && p.lastName && (
-    (p.phone && (typeof p.phone === 'string' ? p.phone.trim() : p.phone)) ||
-    (p.email && (typeof p.email === 'string' ? p.email.trim() : p.email)) ||
-    !!(p.linkedInUrl || p.linkedin)
-  ));
+  // Top-8 uses only action-ready leads for the advisor queue (shared helper in data.js)
+  const isReady = typeof isProspectReady === 'function' ? isProspectReady : (p => !!(p.firstName && p.lastName));
   const top = [...PROSPECTS].filter(isReady).sort((a,b)=>b.priorityScore-a.priorityScore).slice(0,8);
   const M = computeMetrics();
   const NM = computeNicheMetrics();
+  const hasBookingLink = !!(ICP_CONFIG?.bookingLink || localStorage.getItem('aum_booking_link'));
+  const isDemoPipeline = !window._firestoreLeadsLoaded && PROSPECTS.some(p => p.id === 'p26');
 
   // ── CLIENT BRIEFS panel (ED/Al) ──────────────────────────────
   // Restore brief from sessionStorage if cleared by page reload
@@ -167,7 +162,7 @@ function pageCommandCenter() {
   return `
   <div class="page-header">
     <div class="page-header-left">
-      <div class="page-title">Command Center</div>
+      <div class="page-title">Today</div>
       <div class="page-subtitle">Your growth cockpit — ${new Date().toLocaleDateString('en-US',{weekday:'long',month:'long',day:'numeric'})}</div>
     </div>
     <div class="page-actions">
@@ -175,6 +170,18 @@ function pageCommandCenter() {
       <button class="btn btn-primary" onclick="navigate('outreach-studio')">Create Outreach</button>
     </div>
   </div>
+  ${!hasBookingLink ? `
+  <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;background:rgba(245,158,11,0.10);border:1px solid rgba(245,158,11,0.35);border-radius:12px;padding:12px 16px;margin-bottom:14px">
+    <div style="display:flex;align-items:center;gap:10px;font-size:12.5px;color:var(--text-primary)">
+      <span style="font-size:16px">⚠️</span>
+      <div><strong>Setup required:</strong> Add your calendar booking link so outreach drafts include a live scheduling link.</div>
+    </div>
+    <button class="btn btn-primary" style="font-size:11.5px;padding:6px 12px" onclick="navigate('settings')">Set Booking Link →</button>
+  </div>` : ''}
+  ${isDemoPipeline ? `
+  <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;background:rgba(96,165,250,0.08);border:1px solid rgba(96,165,250,0.25);border-radius:10px;padding:8px 14px;margin-bottom:14px;font-size:11.5px;color:var(--text-secondary)">
+    <span>ℹ️ <strong>Sample Pipeline View:</strong> Showing seeded demonstration prospects until live cohort assignments are loaded for this account.</span>
+  </div>` : ''}
   <div class="kpi-strip">
     <div class="kpi-card" style="--kpi-color:linear-gradient(90deg,#60a5fa,#818cf8);cursor:pointer;transition:transform .15s,box-shadow .15s"
       onclick="navigate('lead-scoreboard')" title="All assigned leads in your pipeline"
@@ -213,42 +220,35 @@ function pageCommandCenter() {
     </div>
   </div>
 
-  <!-- My Activity — pre-populated from localStorage, overwritten by Firestore -->
+  <!-- Logged Outreach Activity (from localStorage) -->
   <div id="my-activity-strip" style="display:flex;gap:10px;margin-bottom:18px;flex-wrap:wrap">
     <div style="flex:1;min-width:110px;background:var(--bg-card);border:1px solid var(--border-default);border-radius:12px;padding:14px 16px;display:flex;align-items:center;gap:10px">
       <span style="font-size:20px">&#x2709;&#xFE0F;</span>
-      <div><div style="font-size:22px;font-weight:900;color:var(--blue)" id="my-stat-sent">&#x2014;</div><div style="font-size:9px;text-transform:uppercase;letter-spacing:.07em;color:var(--text-muted);margin-top:2px">Sent</div></div>
+      <div><div style="font-size:22px;font-weight:900;color:var(--blue)" id="my-stat-sent">0</div><div style="font-size:9px;text-transform:uppercase;letter-spacing:.07em;color:var(--text-muted);margin-top:2px">Outreach Sent</div></div>
     </div>
     <div style="flex:1;min-width:110px;background:var(--bg-card);border:1px solid var(--border-default);border-radius:12px;padding:14px 16px;display:flex;align-items:center;gap:10px">
       <span style="font-size:20px">&#x1F4AC;</span>
-      <div><div style="font-size:22px;font-weight:900;color:var(--emerald)" id="my-stat-replied">&#x2014;</div><div style="font-size:9px;text-transform:uppercase;letter-spacing:.07em;color:var(--text-muted);margin-top:2px">Replies</div></div>
+      <div><div style="font-size:22px;font-weight:900;color:var(--emerald)" id="my-stat-replied">0</div><div style="font-size:9px;text-transform:uppercase;letter-spacing:.07em;color:var(--text-muted);margin-top:2px">Logged Replies</div></div>
     </div>
     <div style="flex:1;min-width:110px;background:var(--bg-card);border:1px solid var(--border-default);border-radius:12px;padding:14px 16px;display:flex;align-items:center;gap:10px">
       <span style="font-size:20px">&#x1F4C5;</span>
-      <div><div style="font-size:22px;font-weight:900;color:var(--amber)" id="my-stat-meetings">&#x2014;</div><div style="font-size:9px;text-transform:uppercase;letter-spacing:.07em;color:var(--text-muted);margin-top:2px">Meetings</div></div>
-    </div>
-    <div style="flex:1;min-width:110px;background:var(--bg-card);border:1px solid var(--border-default);border-radius:12px;padding:14px 16px;display:flex;align-items:center;gap:10px">
-      <span style="font-size:20px">&#x1F3AF;</span>
-      <div><div style="font-size:22px;font-weight:900;color:var(--violet)" id="my-stat-rate">&#x2014;</div><div style="font-size:9px;text-transform:uppercase;letter-spacing:.07em;color:var(--text-muted);margin-top:2px">Contact Rate</div></div>
+      <div><div style="font-size:22px;font-weight:900;color:var(--amber)" id="my-stat-meetings">0</div><div style="font-size:9px;text-transform:uppercase;letter-spacing:.07em;color:var(--text-muted);margin-top:2px">Logged Meetings</div></div>
     </div>
   </div>
   <script>
-  // Bug #6 fix — hydrate activity strip from localStorage immediately (no Firestore wait)
+  // Hydrate activity strip from localStorage immediately
   (function _hydrateActivityStrip() {
     try {
       const log = JSON.parse(localStorage.getItem('aumOutreachLog') || '[]');
       const sent     = log.filter(e => e.sent).length;
       const replied  = log.filter(e => e.outcome && ['reply','positive','meeting'].includes(e.outcome)).length;
       const meetings = log.filter(e => e.outcome === 'meeting').length;
-      const rate     = sent > 0 ? Math.round((replied / sent) * 100) : 0;
       const s = document.getElementById('my-stat-sent');
       const r = document.getElementById('my-stat-replied');
       const m = document.getElementById('my-stat-meetings');
-      const c = document.getElementById('my-stat-rate');
-      if (s) s.textContent = sent     > 0 ? sent     : '—';
-      if (r) r.textContent = replied  > 0 ? replied  : '—';
-      if (m) m.textContent = meetings > 0 ? meetings : '—';
-      if (c) c.textContent = sent     > 0 ? rate + '%' : '—';
+      if (s) s.textContent = sent;
+      if (r) r.textContent = replied;
+      if (m) m.textContent = meetings;
     } catch(e) { /* silently degrade */ }
   })();
   </script>
@@ -269,7 +269,7 @@ function pageCommandCenter() {
               <div class="queue-name">${getDisplayName(p)}</div>
               <div class="queue-meta">${p.niche} · ${p.city}, ${p.state}</div>
             </div>
-            ${getStatusPill(p.status)}
+            ${typeof getOpportunityStagePill === 'function' ? getOpportunityStagePill(p) : getStatusPill(p.status)}
             <span class="queue-score">${p.priorityScore}</span>
             <span class="queue-action" onclick="event.stopPropagation();setOutreachProspect('${p.id}');navigate('outreach-studio')">Draft</span>
           </div>`).join('')}
@@ -316,6 +316,27 @@ function pageCommandCenter() {
         </div>
         <div style="margin-top:8px;font-size:10px;color:var(--text-muted);font-weight:600">View prospects →</div>
       </div>`).join('')}
+    </div>
+  </div>
+  <div class="section">
+    <div class="section-header">
+      <div class="section-title"><div class="section-title-dot" style="background:var(--emerald)"></div>Weekly Growth Rhythm &amp; Coaching</div>
+      <span style="font-size:11px;color:var(--text-muted)">90-Day Pilot Cadence</span>
+    </div>
+    <div class="card" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px">
+      ${[
+        { k: 'mon_queue',  label: 'Monday: Review weekly queue & approve outreach' },
+        { k: 'mid_blocks', label: 'Mid-week: Complete 2 protected outreach blocks' },
+        { k: 'fri_coach',  label: 'Weekly 30-min Coaching: Review replies & bottlenecks' },
+      ].map(item => {
+        let state = {};
+        try { state = JSON.parse(localStorage.getItem('aumWeeklyCommitments') || '{}'); } catch(e) {}
+        const checked = !!state[item.k];
+        return `<label style="display:flex;align-items:flex-start;gap:10px;padding:10px 12px;background:var(--bg-elevated);border:1px solid ${checked ? 'rgba(16,185,129,0.35)' : 'var(--border-subtle)'};border-radius:10px;cursor:pointer;font-size:12px;line-height:1.45;color:var(--text-secondary)">
+          <input type="checkbox" ${checked ? 'checked' : ''} onchange="toggleWeeklyCommitment('${item.k}', this.checked)" style="margin-top:2px;accent-color:var(--emerald);cursor:pointer" />
+          <span style="${checked ? 'text-decoration:line-through;color:var(--text-muted)' : ''}">${item.label}</span>
+        </label>`;
+      }).join('')}
     </div>
   </div>
   <div class="section" id="al-briefs-section">
@@ -458,15 +479,7 @@ function sbSortBy(col) {
 }
 
 function pageLeadScoreboard() {
-  // Action-ready: name + any contact method (phone OR email OR LinkedIn).
-  // propertyAddress removed from gate — professional niches (physicians, execs, law partners,
-  // business owners, HENRYs, etc.) never have a home address in the master_leads schema.
-  // Incomplete leads sit in 'Needs Data' until enrichment adds at least one contact field.
-  const isReady = p => !!(p.firstName && p.lastName && (
-    (p.phone && (typeof p.phone === 'string' ? p.phone.trim() : p.phone)) ||
-    (p.email && (typeof p.email === 'string' ? p.email.trim() : p.email)) ||
-    !!(p.linkedInUrl || p.linkedin)
-  ));
+  const isReady = typeof isProspectReady === 'function' ? isProspectReady : (p => !!(p.firstName && p.lastName));
 
   // _cohortView = true when navigating from Prospect Mine "Load →" button.
   // In cohort mode we show ALL leads in the niche so advisors can see their
@@ -505,10 +518,10 @@ function pageLeadScoreboard() {
   if (activeFilters.niche !== 'all') list = list.filter(p => p.nicheId === activeFilters.niche);
 
   // ── Enrichment segment filter (AND'd on top of niche + status) ────────────
-  // Filters by which data fields are actually populated on each lead.
-  const _hasPhone   = p => !!(p.phone    && (typeof p.phone    === 'string' ? p.phone.trim()    : p.phone));
-  const _hasEmail   = p => !!(p.email    && (typeof p.email    === 'string' ? p.email.trim()    : p.email));
-  const _hasLinkedIn= p => !!(p.linkedInUrl || p.linkedin);
+  // Uses shared getProspectContact() so unmasked ENRICHMENT_STORE contacts are recognized.
+  const _hasPhone   = p => typeof getProspectContact === 'function' ? !!getProspectContact(p).phone : !!(p.phone && p.phone.trim());
+  const _hasEmail   = p => typeof getProspectContact === 'function' ? !!getProspectContact(p).email : !!(p.email && p.email.trim());
+  const _hasLinkedIn= p => typeof getProspectContact === 'function' ? !!getProspectContact(p).linkedin : !!(p.linkedInUrl || p.linkedin);
   const _hasAddress = p => !!(p.propertyAddress && p.propertyAddress.trim());
   const _hasHome    = p => !!(p.homeValue && p.homeValue > 0);
   const _fullContact= p => _hasEmail(p) && _hasPhone(p);  // fully contactable = email + phone
@@ -571,7 +584,7 @@ function pageLeadScoreboard() {
   return `
   <div class="page-header">
     <div class="page-header-left">
-      <div class="page-title">Lead Scoreboard${isCohortView && cohortNiche ? ` <span style="font-size:14px;font-weight:500;color:var(--text-muted)">— ${cohortNiche.icon} ${cohortNiche.name}</span>` : ''}</div>
+      <div class="page-title">Opportunities${isCohortView && cohortNiche ? ` <span style="font-size:14px;font-weight:500;color:var(--text-muted)">— ${cohortNiche.icon} ${cohortNiche.name}</span>` : ''}</div>
       <div class="page-subtitle">
         ${isCohortView
           ? `${totalFiltered.toLocaleString()} leads in cohort · Page ${page} of ${totalPages} · <span style="color:var(--amber);font-weight:600">Cohort View</span> <span style="opacity:0.6;font-size:10px">— <a href="#" onclick="window._cohortView=false;setFilter('niche','all');navigate('lead-scoreboard');return false" style="color:var(--text-muted);text-decoration:underline">Exit to All Ready</a></span>`
@@ -640,7 +653,7 @@ function pageLeadScoreboard() {
       ${seg('has-address','🏠','Has Address', segHasAddress,  'var(--amber)')}
       ${seg('has-home',   '💰','Has Home Value', segHasHome,  'var(--rose)')}
       ${!segFullContact && !segHasPhone && !segHasEmail && !segHasLinkedIn && !segHasAddress && !segHasHome
-        ? '<span style="font-size:11px;color:var(--text-muted);padding-left:4px">No enrichment data yet — run Apollo or import enrichment CSV</span>'
+        ? '<span style="font-size:11px;color:var(--text-muted);padding-left:4px">Research in progress — verified contacts appear here automatically</span>'
         : ''}
     </div>`;
   })()}
@@ -649,8 +662,8 @@ function pageLeadScoreboard() {
     <div class="empty-state">
       <div class="empty-state-icon">💎</div>
       <div class="empty-state-title">No prospects match this filter</div>
-      <div class="empty-state-sub">Try selecting a different status or import new prospects via CSV.</div>
-      <button class="btn btn-primary" style="margin-top:14px" onclick="setFilter('status','all');navigate('lead-scoreboard')">Clear Filter</button>
+      <div class="empty-state-sub">Try clearing your filters or switching to Needs Data to view prospects still in research.</div>
+      <button class="btn btn-primary" style="margin-top:14px" onclick="activeFilters.niche='all';activeFilters.enrichment='all';setFilter('status','all');navigate('lead-scoreboard')">Clear Filter</button>
     </div>`:`
     <div class="table-wrap">
       <table class="data-table">
@@ -773,7 +786,7 @@ function pageOutreachStudio() {
   return `
   <div class="page-header">
     <div class="page-header-left">
-      <div class="page-title">Outreach Studio</div>
+      <div class="page-title">Messages</div>
       <div class="page-subtitle">AI-drafted, compliance-aware outreach for every prospect</div>
     </div>
     <div class="page-actions">
@@ -997,7 +1010,7 @@ function pageMeetingPrep() {
     : PROSPECTS.find(x=>['Booked','Meeting Requested'].includes(x.status)) || null;
   if (!p && upcoming.length === 0) return `
   <div class="page-header">
-    <div class="page-header-left"><div class="page-title">Meeting Prep</div>
+    <div class="page-header-left"><div class="page-title">Meetings</div>
       <div class="page-subtitle">AI-generated pre-meeting dossier — show up sharp</div></div>
   </div>
   <div class="section">
@@ -1047,17 +1060,17 @@ function pageMeetingPrep() {
 
   const discoveryQs = [
     'Where are you today with financial planning — does anyone coordinate the full picture for you?',
-    'What does the next 3–5 years look like — any major transitions on the horizon?',
-    'What would a successful outcome from a relationship like this look like for you?',
-    `How are you currently thinking about ${reason0.length > 60 ? 'your financial priorities' : reason0}?`
+    'What does the next 3–5 years look like — any major career, business, or family transitions on the horizon?',
+    'What would a successful outcome from an advisor relationship look like for you?',
+    `What is top of mind right now as you navigate ${niche ? niche.toLowerCase() + ' decisions' : 'your current priorities'}?`
   ].map((q,i)=>`<div style="padding:8px 10px;background:var(--bg-elevated);border-radius:6px;font-size:12px;color:var(--text-secondary);margin-bottom:5px;line-height:1.6">${i+1}. ${q}</div>`).join('');
 
-  const planningGaps = ['No coordinated strategy across all asset classes','Unclear succession or transition timeline','Suboptimal tax positioning at this wealth level','Estate and legacy documentation incomplete']
-    .map((g,i)=>`<div class="signal-row"><span class="signal-label">${i+1}.</span><span class="signal-value">${g}</span></div>`).join('');
+  const planningGaps = ['Hypothesis: No single coordinated strategy across all asset classes','Hypothesis: Succession, exit, or retirement timeline may need stress-testing','Hypothesis: Tax positioning and liquidity timing could be optimized','Hypothesis: Estate and legacy documentation may need a fresh review']
+    .map((g,i)=>`<div class="signal-row"><span class="signal-label">Hypothesis ${i+1}</span><span class="signal-value">${g.replace(/^Hypothesis:\s*/,'')}</span></div>`).join('');
 
   return `
   <div class="page-header">
-    <div class="page-header-left"><div class="page-title">Meeting Prep</div>
+    <div class="page-header-left"><div class="page-title">Meetings</div>
       <div class="page-subtitle">AI-generated pre-meeting dossier — show up sharp</div></div>
     <div class="page-actions">
       <button class="btn btn-secondary" onclick="showToast('Dossier exported to PDF','📄')">Export PDF</button>
@@ -1137,6 +1150,18 @@ function pageManagerConsole() {
       </div>
     </div>
   </div>
+  ${!hasBookingLink ? `
+  <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;background:rgba(245,158,11,0.10);border:1px solid rgba(245,158,11,0.35);border-radius:12px;padding:12px 16px;margin-bottom:14px">
+    <div style="display:flex;align-items:center;gap:10px;font-size:12.5px;color:var(--text-primary)">
+      <span style="font-size:16px">⚠️</span>
+      <div><strong>Setup required:</strong> Add your calendar booking link so outreach drafts include a live scheduling link.</div>
+    </div>
+    <button class="btn btn-primary" style="font-size:11.5px;padding:6px 12px" onclick="navigate('settings')">Set Booking Link →</button>
+  </div>` : ''}
+  ${isDemoPipeline ? `
+  <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;background:rgba(96,165,250,0.08);border:1px solid rgba(96,165,250,0.25);border-radius:10px;padding:8px 14px;margin-bottom:14px;font-size:11.5px;color:var(--text-secondary)">
+    <span>ℹ️ <strong>Sample Pipeline View:</strong> Showing seeded demonstration prospects until live cohort assignments are loaded for this account.</span>
+  </div>` : ''}
   <div class="kpi-strip">
     <div class="gem-metric"><div class="gem-metric-label">Total Prospects</div><div class="gem-metric-value">${M.total}</div><div class="gem-metric-sub">↑ ${M.newThisWeek || 0} new this week</div></div>
     <div class="gem-metric"><div class="gem-metric-label">Meetings Booked</div><div class="gem-metric-value">${M.booked}</div><div class="gem-metric-sub">↑ +2 vs last month</div></div>
@@ -1358,7 +1383,7 @@ function pageNicheMapping() {
         <span style="font-size:24px">⚡</span>
         <div>
           <div style="font-size:13px;font-weight:700;color:var(--blue);margin-bottom:4px">This is your early signal — not your final score</div>
-          <div style="font-size:12px;color:var(--text-secondary);line-height:1.6">The engine has scored your macro answers across all 12 niches. Complete ${totalMesoMicro} more targeted questions to unlock precision scores, zone-by-zone breakdowns, and your generated ICP profile.</div>
+          <div style="font-size:12px;color:var(--text-secondary);line-height:1.6">The engine has scored your macro answers across all ${NICHES.length} niches. Complete ${totalMesoMicro} more targeted questions to unlock precision scores, zone-by-zone breakdowns, and your generated ICP profile.</div>
         </div>
       </div>
       <div class="section-header" style="margin-bottom:14px"><div class="section-title"><div class="section-title-dot"></div>Preliminary Top 3 Niche Matches</div></div>
@@ -1495,11 +1520,17 @@ function pageNicheMapping() {
         </div>
         <span style="font-size:11px;color:var(--emerald);font-weight:600">View →</span>
       </div>` : ''}
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px 16px;background:rgba(96,165,250,0.08);border:1px solid rgba(96,165,250,0.28);border-radius:10px;margin-bottom:14px">
+        <div style="font-size:12px;color:var(--text-secondary)">
+          <strong style="color:var(--text-primary)">Already know your niche?</strong> Skip the deep assessment and set your 5 core inputs (niche, geography, minimum investable assets, planning focus, and booking link) directly.
+        </div>
+        <button class="btn btn-secondary" style="font-size:11.5px;padding:6px 12px;white-space:nowrap" onclick="navigate('settings')">I already know my niche →</button>
+      </div>
       ${renderProgressBar()}
       <div class="wizard-stage">
         <div class="wizard-stage-header">
-          <div class="wizard-stage-title">Stage 1 of 3 — Macro Scan</div>
-          <div class="wizard-stage-sub">${macroQs.length} broad questions that calibrate your baseline across all 12 niches. The engine uses these to build your personalised path for Stages 2 and 3.</div>
+          <div class="wizard-stage-title">Stage 1 of 5 — Macro Scan</div>
+          <div class="wizard-stage-sub">${macroQs.length} broad questions that calibrate your baseline across all ${NICHES.length} niches.</div>
         </div>
         ${macroQs.map((q, i) => renderQuestion(q, i, macroQs.length)).join('')}
         <div class="wizard-nav">
@@ -1528,7 +1559,7 @@ function pageNicheMapping() {
     ${renderProgressBar()}
     <div class="wizard-stage">
       <div class="wizard-stage-header">
-        <div class="wizard-stage-title">Stage ${stage + 1} of 3 — ${sc.title}</div>
+        <div class="wizard-stage-title">Stage ${stage + 1} of 5 — ${sc.title}</div>
         <div class="wizard-stage-sub">${sc.sub} Answer as honestly as possible — the engine rewards accuracy.</div>
       </div>
       ${currentQs.length === 0
@@ -2343,6 +2374,109 @@ function pageTermsOfService() {
         The AUM Engine is operated by Fin-Tegration Consulting, LLC · Pilot Phase ·
         <a href="#" onclick="navigate('privacy');return false" style="color:var(--blue)">Privacy Policy</a>
       </div>
+    </div>
+  </div>`;
+}
+
+// =====================================
+// WHOLESALER & FIRM RELATIONSHIP PIPELINE (OPERATOR ONLY)
+// =====================================
+function pageWholesalerPipeline() {
+  const list = typeof _loadWholesalerPipeline === 'function' ? _loadWholesalerPipeline() : [];
+  const meetingsSet = list.filter(x => ['Meeting Set','Products Discussed','Products Sold'].includes(x.stage)).length;
+  const discussed   = list.filter(x => ['Products Discussed','Products Sold'].includes(x.stage)).length;
+  const sold        = list.filter(x => x.stage === 'Products Sold').length;
+  const stageColors = {
+    'Target Advisor / Firm': 'var(--text-muted)',
+    'Relationship Opened':   'var(--blue)',
+    'Meeting Set':           'var(--amber)',
+    'Products Discussed':    'var(--violet)',
+    'Products Sold':         'var(--emerald)',
+  };
+
+  return `
+  <div class="page-header">
+    <div class="page-header-left">
+      <div class="page-title">Wholesaler &amp; Firm Pipeline</div>
+      <div class="page-subtitle">Track advisor relationships, meetings set, products discussed, and products sold — strictly separate from advisor client PII</div>
+    </div>
+  </div>
+
+  <div class="kpi-strip">
+    <div class="kpi-card" style="--kpi-color:linear-gradient(90deg,#60a5fa,#818cf8)">
+      <div class="kpi-label">Active Relationships</div><div class="kpi-value">${list.length}</div>
+      <div class="kpi-delta neutral">Advisors &amp; Firms</div>
+    </div>
+    <div class="kpi-card" style="--kpi-color:linear-gradient(90deg,#fbbf24,#f59e0b)">
+      <div class="kpi-label">Meetings Set</div><div class="kpi-value">${meetingsSet}</div>
+      <div class="kpi-delta up">Calendar confirmed</div>
+    </div>
+    <div class="kpi-card" style="--kpi-color:linear-gradient(90deg,#a78bfa,#7c3aed)">
+      <div class="kpi-label">Products Discussed</div><div class="kpi-value">${discussed}</div>
+      <div class="kpi-delta up">Active solutions</div>
+    </div>
+    <div class="kpi-card" style="--kpi-color:linear-gradient(90deg,#34d399,#10b981)">
+      <div class="kpi-label">Products Sold</div><div class="kpi-value">${sold}</div>
+      <div class="kpi-delta up">Closed / Funded</div>
+    </div>
+  </div>
+
+  <div class="section">
+    <div class="section-header"><div class="section-title"><div class="section-title-dot"></div>Add Relationship / Product Opportunity</div></div>
+    <div class="card" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;align-items:end">
+      <div>
+        <label style="display:block;font-size:10.5px;color:var(--text-muted);margin-bottom:4px">Advisor / Firm</label>
+        <input id="ws-advisor" class="form-input" placeholder="e.g. Heartland Wealth Group" style="width:100%" />
+      </div>
+      <div>
+        <label style="display:block;font-size:10.5px;color:var(--text-muted);margin-bottom:4px">Channel</label>
+        <select id="ws-channel" class="form-select" style="width:100%">
+          <option>Direct Relationship</option>
+          <option>Wholesaler Intro</option>
+          <option>Recruiter Placement</option>
+          <option>Firm / BD Partner</option>
+        </select>
+      </div>
+      <div>
+        <label style="display:block;font-size:10.5px;color:var(--text-muted);margin-bottom:4px">Stage</label>
+        <select id="ws-stage" class="form-select" style="width:100%">
+          ${(typeof WHOLESALER_STAGES !== 'undefined' ? WHOLESALER_STAGES : ['Target Advisor / Firm','Relationship Opened','Meeting Set','Products Discussed','Products Sold']).map(s => `<option>${s}</option>`).join('')}
+        </select>
+      </div>
+      <div>
+        <label style="display:block;font-size:10.5px;color:var(--text-muted);margin-bottom:4px">Products Discussed</label>
+        <input id="ws-products" class="form-input" placeholder="e.g. Tax-Managed SMA, Alts" style="width:100%" />
+      </div>
+      <div>
+        <label style="display:block;font-size:10.5px;color:var(--text-muted);margin-bottom:4px">Notes / Est. Volume</label>
+        <input id="ws-notes" class="form-input" placeholder="Next step or ticket size" style="width:100%" />
+      </div>
+      <button class="btn btn-primary" onclick="addWholesalerDeal()" style="height:36px">+ Add Relationship</button>
+    </div>
+  </div>
+
+  <div class="section">
+    <div class="section-header"><div class="section-title"><div class="section-title-dot"></div>Relationship &amp; Product Tracker (${list.length})</div></div>
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr><th>Advisor / Firm</th><th>Channel</th><th>Stage</th><th>Products Discussed</th><th>Notes</th><th>Actions</th></tr>
+        </thead>
+        <tbody>
+          ${list.map(w => `
+          <tr>
+            <td style="font-weight:600;color:var(--text-primary)">${w.advisor}</td>
+            <td><span class="tag">${w.channel}</span></td>
+            <td><span style="font-size:11px;font-weight:700;color:${stageColors[w.stage] || 'var(--text-secondary)'}">${w.stage}</span></td>
+            <td style="font-size:12px;color:var(--text-secondary)">${w.products}</td>
+            <td style="font-size:11.5px;color:var(--text-muted)">${w.notes || '—'}</td>
+            <td style="white-space:nowrap">
+              ${w.stage !== 'Products Sold' ? `<button class="btn btn-ghost" style="font-size:11px;padding:4px 8px" onclick="advanceWholesalerStage('${w.id}')">Advance →</button>` : '<span style="font-size:11px;color:var(--emerald);font-weight:700">✓ Closed</span>'}
+              <button class="btn btn-ghost" style="font-size:11px;padding:4px 8px;color:var(--rose)" onclick="removeWholesalerDeal('${w.id}')">✕</button>
+            </td>
+          </tr>`).join('')}
+        </tbody>
+      </table>
     </div>
   </div>`;
 }

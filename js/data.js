@@ -555,6 +555,54 @@ function refreshAlerts() {
 
 const PIPELINE_COLUMNS = ['New','Contacted','Engaged','Nurture','Meeting Requested','Booked','Dead','Snoozed'];
 
+function isUsableContact(val) {
+  if (!val || typeof val !== 'string') return false;
+  const s = val.trim();
+  return s.length > 0 && !s.includes('*');
+}
+
+function getProspectContact(p) {
+  if (!p) return { phone: '', email: '', linkedin: '', rawPhone: '', rawEmail: '', isPhoneMasked: false, isEmailMasked: false };
+  const enr = typeof getEnrichment === 'function' ? getEnrichment(p.id) : null;
+  const rawPhone = (p.phone && typeof p.phone === 'string' ? p.phone.trim() : '') || (enr && enr.personalPhone) || '';
+  const rawEmail = (p.email && typeof p.email === 'string' ? p.email.trim() : '') || (enr && (enr.personalEmail || enr.workEmail)) || '';
+  const linkedin = p.linkedInUrl || p.linkedin || (enr && enr.linkedin) || '';
+  return {
+    phone: isUsableContact(rawPhone) ? rawPhone : '',
+    email: isUsableContact(rawEmail) ? rawEmail : '',
+    linkedin: isUsableContact(linkedin) ? linkedin.trim() : '',
+    rawPhone,
+    rawEmail,
+    isPhoneMasked: !!rawPhone && rawPhone.includes('*'),
+    isEmailMasked: !!rawEmail && rawEmail.includes('*'),
+  };
+}
+
+function isProspectReady(p) {
+  if (!p || !p.firstName || !p.lastName) return false;
+  const c = getProspectContact(p);
+  return !!(c.phone || c.email || c.linkedin);
+}
+
+function getOpportunityStage(p) {
+  if (!p) return 'Researched Prospect';
+  if (p.status === 'Booked') return 'Confirmed Meeting';
+  if (p.status === 'Engaged' || p.status === 'Meeting Requested') return 'Engaged';
+  if (isProspectReady(p)) return 'Verified Contact';
+  return 'Researched Prospect';
+}
+
+function getOpportunityStagePill(p) {
+  const stage = getOpportunityStage(p);
+  const styles = {
+    'Confirmed Meeting': 'background:rgba(16,185,129,0.14);color:var(--emerald);border:1px solid rgba(16,185,129,0.35)',
+    'Engaged':           'background:rgba(167,139,250,0.14);color:var(--violet);border:1px solid rgba(167,139,250,0.35)',
+    'Verified Contact':  'background:rgba(96,165,250,0.14);color:var(--blue);border:1px solid rgba(96,165,250,0.35)',
+    'Researched Prospect':'background:rgba(148,163,184,0.12);color:var(--text-muted);border:1px solid var(--border-default)',
+  };
+  return `<span style="display:inline-flex;align-items:center;padding:2px 7px;border-radius:999px;font-size:10px;font-weight:700;white-space:nowrap;${styles[stage] || styles['Researched Prospect']}">${stage}</span>`;
+}
+
 // ===== COMPUTED METRICS (stable — no Math.random) =====
 // M.total uses window._firestoreLeadTotal when available (accurate count from DB).
 // Falls back to PROSPECTS.length during initial hydration.
@@ -567,17 +615,10 @@ function computeMetrics() {
   const engaged   = PROSPECTS.filter(p => ['Engaged','Meeting Requested','Booked'].includes(p.status)).length;
   const dead      = PROSPECTS.filter(p => p.status === 'Dead').length;
 
-  // Action-ready = name + any contact method (phone OR email OR LinkedIn)
-  // propertyAddress NOT required — professional niches never have a home address.
-  const readyCount     = PROSPECTS.filter(p =>
-    !!(p.firstName && p.lastName && (
-      (p.phone && (typeof p.phone === 'string' ? p.phone.trim() : p.phone)) ||
-      (p.email && (typeof p.email === 'string' ? p.email.trim() : p.email)) ||
-      !!(p.linkedInUrl || p.linkedin)
-    ))
-  ).length;
-  // Enriched = has verified phone (NPI/PDL)
-  const enrichedCount  = PROSPECTS.filter(p => p.phone && p.phone.trim()).length;
+  // Action-ready = name + any unmasked, usable contact method (phone OR email OR LinkedIn)
+  const readyCount     = PROSPECTS.filter(isProspectReady).length;
+  // Enriched = has verified, unmasked phone
+  const enrichedCount  = PROSPECTS.filter(p => !!getProspectContact(p).phone).length;
   // Needs Data = assigned but not yet ready
   const needsDataCount = assigned - readyCount;
 

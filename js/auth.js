@@ -278,15 +278,22 @@ auth.onAuthStateChanged(async (user) => {
     // Start presence tracking (non-blocking)
     if (typeof initPresence === 'function') initPresence(user);
 
+    // Expose operator helper + reveal collapsible Operator Tools tree for operators only
+    window._isOperatorRole = () => !!isOp;
+    const opTreeWrap      = document.getElementById('operator-tree-wrap');
+    if (opTreeWrap)      opTreeWrap.style.display      = isOp ? 'block' : 'none';
+
     // Show admin nav item if operator
     const adminNavItem    = document.getElementById('nav-admin-dashboard');
     const adminNavSection = document.getElementById('admin-nav-section');
     if (adminNavItem)    adminNavItem.style.display    = isOp ? 'flex'  : 'none';
     if (adminNavSection) adminNavSection.style.display = isOp ? 'block' : 'none';
 
-    // C18-1: Manager Console — operator only
+    // C18-1: Manager Console & Wholesaler Pipeline — operator only
     const managerNavItem = document.getElementById('nav-manager-console');
     if (managerNavItem) managerNavItem.style.display = isOp ? 'flex' : 'none';
+    const wholesalerNavItem = document.getElementById('nav-wholesaler-pipeline');
+    if (wholesalerNavItem) wholesalerNavItem.style.display = isOp ? 'flex' : 'none';
 
     // Security Sentinel nav — operator only + sentinel_enabled flag
     const sentinelNavItem    = document.getElementById('nav-security-sentinel');
