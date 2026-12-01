@@ -234,11 +234,13 @@ async function loadAssignedLeadsFromFirestore(uid) {
         nicheId:       a.nicheId  || lead.nicheId  || 'n0',
         assets:        a.assets   || lead.estimatedAUM || lead.assets || '$1M+',
 
-        // Pipeline state
-        status:        a.advisorStatus       || 'New',
+        // Pipeline state — preserve lead_assignments status over master_leads.status
+        status:        a.advisorStatus || a.status || lead.status || 'New',
         assignedRep:   'You',
-        lastActivity:  a.assignedAt
-                         ? new Date(a.assignedAt).toLocaleDateString('en-US',{month:'short',day:'numeric'})
+        assignedAt:    a.assignedAt || lead.assignedAt || null,
+        updatedAt:     a.updatedAt  || lead.updatedAt  || null,
+        lastActivity:  (a.updatedAt || a.assignedAt)
+                         ? new Date(a.updatedAt || a.assignedAt).toLocaleDateString('en-US',{month:'short',day:'numeric'})
                          : 'Today',
 
         // Source badge
@@ -321,6 +323,7 @@ async function updateLeadStatusInFirestore(assignmentId, newStatus) {
   try {
     await _getDB().collection('lead_assignments').doc(assignmentId).update({
       advisorStatus: newStatus,
+      status:        newStatus,
       updatedAt:     new Date().toISOString(),
     });
   } catch(e) { console.warn('[db.js] updateLeadStatus failed:', e); }

@@ -129,22 +129,28 @@ function setAuthLoading(loading) {
 
 function resetGoogleBtn() { _resetAuthButtons(); }
 
+function _computeUserInitials(name) {
+  const clean = (name || '').replace(/\([^)]*\)/g, '').trim() || (name || '').trim() || 'AD';
+  const parts = clean.split(/[\s._-]+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+  }
+  return clean.slice(0, 2).toUpperCase() || 'AD';
+}
+
 function updateUserDisplay(user) {
   // Show user email and dynamic avatar initials in sidebar footer
   const nameEl = document.getElementById('user-display-name');
   const emailEl = document.getElementById('user-display-email');
   const avatarEl = document.getElementById('user-avatar');
+  const acctAvatarEl = document.getElementById('acct-avatar');
   if (!user) return;
   const display = (user.displayName || (user.email ? user.email.split('@')[0] : 'Advisor')).trim();
   if (nameEl) nameEl.textContent = display;
   if (emailEl && user.email) emailEl.textContent = user.email;
-  if (avatarEl) {
-    const parts = display.split(/[\s._-]+/).filter(Boolean);
-    const initials = parts.length >= 2
-      ? (parts[0][0] + parts[parts.length - 1][0]).toUpperCase()
-      : display.slice(0, 2).toUpperCase();
-    avatarEl.textContent = initials || 'AD';
-  }
+  const initials = _computeUserInitials(display);
+  if (avatarEl) avatarEl.textContent = initials;
+  if (acctAvatarEl) acctAvatarEl.textContent = initials;
 }
 
 // ===== AUTH STATE LISTENER =====
@@ -155,6 +161,7 @@ auth.onAuthStateChanged(async (user) => {
   if (user) {
     currentUID = user.uid;
     window._currentUser = user;
+    updateUserDisplay(user);
 
     // ── C40 INVITE-ONLY GATE ──────────────────────────────────────────────
     // Operator always passes. Everyone else must exist in advisor_pool OR
@@ -272,6 +279,8 @@ auth.onAuthStateChanged(async (user) => {
         _flushDemoLeads('bootstrapUserData — ' + data.assignedLeads.length + ' assigned leads loaded');
         if (typeof refreshAlerts === 'function') refreshAlerts();
       }
+      updateUserDisplay(user);
+      if (typeof _updateNavAlertBadge === 'function') _updateNavAlertBadge();
 
       // Load booking link from Firestore → hydrate ICP_CONFIG + localStorage
       if (typeof loadBookingLink === 'function') {
@@ -618,7 +627,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const nameDisp = document.getElementById('acct-name-display');
       if (nameDisp) nameDisp.textContent = newName;
       // Sync avatar initials
-      const initials = newName.split(' ').map(w => w[0]).join('').toUpperCase().slice(0, 2);
+      const initials = _computeUserInitials(newName);
       const avatarEl = document.getElementById('acct-avatar');
       if (avatarEl) avatarEl.textContent = initials;
       const sidebarAvatar = document.getElementById('user-avatar');

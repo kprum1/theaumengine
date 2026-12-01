@@ -134,6 +134,7 @@ function initWithUserData(data) {
       console.info(`[AUM] Loaded ${fresh.length} assigned lead(s) from Firestore.`);
     }
     activeOutreachProspectId = PROSPECTS[0]?.id || activeOutreachProspectId;
+    if (typeof _updateNavAlertBadge === 'function') _updateNavAlertBadge();
   }
 
   // ── CLIENT INTELLIGENCE: load ED situations + Al assignments (non-blocking) ──
@@ -158,6 +159,7 @@ function initWithUserData(data) {
         const freshAl = assigns.filter(l => l.masterLeadId && !existingIds.has(l.masterLeadId));
         if (freshAl.length > 0) {
           PROSPECTS.unshift(...freshAl);
+          if (typeof _updateNavAlertBadge === 'function') _updateNavAlertBadge();
           console.info(`[AUM] Injected ${freshAl.length} routing-engine lead(s) (migrated from al_assignments) into PROSPECTS.`);
           // Re-render current page to show new leads (non-blocking)
           requestAnimationFrame(() => { if (typeof renderPage === 'function') renderPage(); });
