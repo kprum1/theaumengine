@@ -591,10 +591,17 @@ function pageLeadScoreboard() {
       }
       case 'fit':      return sign * ((a.fitScore      || 0) - (b.fitScore      || 0));
       case 'timing':   return sign * ((a.timingScore   || 0) - (b.timingScore   || 0));
-      case 'priority': return sign * ((a.priorityScore || 0) - (b.priorityScore || 0));
       case 'status':   return sign * (a.status || '').localeCompare(b.status || '');
       case 'homeValue':return sign * ((a.homeValue || 0) - (b.homeValue || 0));
-      default:         return sign * ((a.priorityScore || 0) - (b.priorityScore || 0));
+      case 'priority':
+      default: {
+        const diff =
+          ((a.priorityScore || 0) - (b.priorityScore || 0)) ||
+          ((a.fitScore      || 0) - (b.fitScore      || 0)) ||
+          ((a.timingScore   || 0) - (b.timingScore   || 0));
+        if (diff !== 0) return sign * diff;
+        return (a.firstName || '').localeCompare(b.firstName || '');
+      }
     }
   });
 
