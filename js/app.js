@@ -1111,13 +1111,18 @@ window.viewEdInCC = function(situationId) {
 };
 
 function filterProspects(q) {
-  const rows = document.querySelectorAll('#scoreboard-body tr');
-  const lq   = q.toLowerCase().trim();
+  const rows  = document.querySelectorAll('#scoreboard-body tr');
+  const cards = document.querySelectorAll('#scoreboard-mobile-cards .sb-mobile-card');
+  const lq    = q.toLowerCase().trim();
   let   visibleCount = 0;
   rows.forEach(row => {
     const match = !lq || row.textContent.toLowerCase().includes(lq);
     row.style.display = match ? '' : 'none';
     if (match) visibleCount++;
+  });
+  cards.forEach(card => {
+    const match = !lq || card.textContent.toLowerCase().includes(lq);
+    card.style.display = match ? '' : 'none';
   });
   // ── Update pagination footer to reflect search results ──
   const subtitleEl = document.querySelector('.page-subtitle');

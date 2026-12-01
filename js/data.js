@@ -51,6 +51,17 @@ const NICHES = [
 // Do NOT remove — this prevents demo pollution in production pipelines.
 window._isDemoMode = true;
 
+// Dynamic relative date helpers so demo seed dates never go stale
+function _demoDateStr(offsetDays) {
+  return new Date(Date.now() + offsetDays * 86400000).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+}
+function _demoLongDateStr(offsetDays) {
+  return new Date(Date.now() + offsetDays * 86400000).toLocaleDateString('en-US', { month: 'long', day: 'numeric' });
+}
+function _demoIsoDate(offsetDays) {
+  return new Date(Date.now() + offsetDays * 86400000).toISOString().slice(0, 10);
+}
+
 // ===== PROSPECTS (28 — demo dataset, flushed when Firestore leads load) =====
 const PROSPECTS = [
   // ── AIRCRAFT OWNERS ──────────────────────────────────────────
@@ -101,13 +112,13 @@ const PROSPECTS = [
     fitScore:82, timingScore:85, priorityScore:84, status:'Meeting Requested', assignedRep:'Maria Lopes',
     source:'Referral — Dr. Kim',
     reasonCodes:['Diamond DA42 owner','Surgery center partner','Income $650K+','No succession plan'],
-    signals:{estimatedAssets:'$3.1M', ageRange:'50–54', relationship:'Referred by Dr. Kim', nextEvent:'Meeting request sent Apr 5'},
-    enrolled:'2026-03-22', lastActivity:'1 day ago',
+    signals:{estimatedAssets:'$3.1M', ageRange:'50–54', relationship:'Referred by Dr. Kim', nextEvent:`Meeting request sent ${_demoDateStr(-2)}`},
+    enrolled:_demoIsoDate(-14), lastActivity:'1 day ago',
     emailDraft:`Hi Lisa,\n\nDr. Kim mentioned you and I wanted to follow up directly.\n\nWe work with physician-pilots who often find that their planning has two separate worlds — the practice and the cockpit — neither of which has ever been coordinated into one strategy. Most find there's real money being left on the table.\n\nI'd love 30 minutes to walk you through what that looks like in practice.\n\nBest,\nYour Name`,
     activityLog:[
-      {type:'Referral Added',    date:'2026-03-22', note:'Dr. Kim warm intro'},
-      {type:'Email Sent',        date:'2026-03-28', note:'Personalized outreach'},
-      {type:'Meeting Requested', date:'2026-04-05', note:'She requested a time — pending confirm'},
+      {type:'Referral Added',    date:_demoIsoDate(-14), note:'Dr. Kim warm intro'},
+      {type:'Email Sent',        date:_demoIsoDate(-7),  note:'Personalized outreach'},
+      {type:'Meeting Requested', date:_demoIsoDate(-2),  note:'She requested a time — pending confirm'},
     ]
   },
   {
@@ -133,14 +144,14 @@ const PROSPECTS = [
     fitScore:88, timingScore:91, priorityScore:90, status:'Meeting Requested', assignedRep:'Big Nate',
     source:'Referral — Tom Bridges',
     reasonCodes:['6-practice dental group','Looking at succession','Age 61, no buy-sell agreement','Referred by existing client'],
-    signals:{estimatedAssets:'$6.8M', ageRange:'60–63', relationship:'Referred by Tom Bridges', nextEvent:'Q2 tax meeting (Apr 20)'},
-    enrolled:'2026-03-05', lastActivity:'5 hours ago',
+    signals:{estimatedAssets:'$6.8M', ageRange:'60–63', relationship:'Referred by Tom Bridges', nextEvent:`Tax & succession call (${_demoDateStr(7)})`},
+    enrolled:_demoIsoDate(-25), lastActivity:'5 hours ago',
     emailDraft:`Hi Sandra,\n\nTom Bridges mentioned you might be thinking about the next chapter for Westhoff Dental Group — specifically the succession question and what that means for your personal wealth.\n\nWe help practice owners navigate exactly that transition: aligning business sale proceeds, retirement income, and legacy planning in one coordinated strategy.\n\nI'd love to schedule 30 minutes if the timing is right. Tom can vouch for how we work.\n\nAll the best,\nYour Name`,
     activityLog:[
-      {type:'Referral Added',    date:'2026-03-05', note:'Tom Bridges referral — warm intro'},
-      {type:'Call',              date:'2026-03-12', note:'8-min call, she is interested'},
-      {type:'Email Sent',        date:'2026-03-28', note:'Meeting request sent'},
-      {type:'Reply Received',    date:'2026-04-01', note:'Positive reply — checking calendar'},
+      {type:'Referral Added',    date:_demoIsoDate(-25), note:'Tom Bridges referral — warm intro'},
+      {type:'Call',              date:_demoIsoDate(-18), note:'8-min call, she is interested'},
+      {type:'Email Sent',        date:_demoIsoDate(-4),  note:'Meeting request sent'},
+      {type:'Reply Received',    date:_demoIsoDate(-1),  note:'Positive reply — checking calendar'},
     ]
   },
   {
@@ -149,13 +160,13 @@ const PROSPECTS = [
     fitScore:85, timingScore:82, priorityScore:84, status:'Booked', assignedRep:'Big Nate',
     source:'Referral — Karen West',
     reasonCodes:['Private equity partner','Year-end liquidity event pending','Active in YPO Dallas','Age 55'],
-    signals:{estimatedAssets:'$7.4M', ageRange:'53–57', relationship:'Referred by Karen West', nextEvent:'Intro meeting booked: Apr 9, 2:00 PM'},
-    enrolled:'2026-03-15', lastActivity:'Today',
-    emailDraft:`Hi Thomas,\n\nLooking forward to our meeting on April 9th. I'll keep it to 30 minutes — prepared a quick overview of a few concepts relevant to your situation at Castellano.\n\nAny prep materials or specific questions you'd like me to address in advance?\n\nBest,\nYour Name`,
+    signals:{estimatedAssets:'$7.4M', ageRange:'53–57', relationship:'Referred by Karen West', nextEvent:`Intro meeting booked: ${_demoDateStr(3)}, 2:00 PM`},
+    enrolled:_demoIsoDate(-16), lastActivity:'Today',
+    emailDraft:`Hi Thomas,\n\nLooking forward to our meeting on ${_demoLongDateStr(3)}. I'll keep it to 30 minutes — prepared a quick overview of a few concepts relevant to your situation at Castellano.\n\nAny prep materials or specific questions you'd like me to address in advance?\n\nBest,\nYour Name`,
     activityLog:[
-      {type:'Referral Added',  date:'2026-03-15', note:'Karen West warm intro'},
-      {type:'Call',            date:'2026-03-22', note:'Great 20-min call. Very interested.'},
-      {type:'Meeting Booked',  date:'2026-04-01', note:'Confirmed Apr 9 @ 2PM via Calendly'},
+      {type:'Referral Added',  date:_demoIsoDate(-16), note:'Karen West warm intro'},
+      {type:'Call',            date:_demoIsoDate(-9),  note:'Great 20-min call. Very interested.'},
+      {type:'Meeting Booked',  date:_demoIsoDate(-1),  note:`Confirmed ${_demoDateStr(3)} @ 2PM via Calendly`},
     ]
   },
   {
@@ -234,13 +245,13 @@ const PROSPECTS = [
     fitScore:87, timingScore:88, priorityScore:88, status:'Booked', assignedRep:'Maria Lopes',
     source:'Referral — Jason Tanner',
     reasonCodes:['Logistics firm — LOI signed for sale','Age 59','$14M expected proceeds','Referred by CPA Jason Tanner'],
-    signals:{estimatedAssets:'$14M (pending close)', ageRange:'58–61', relationship:'CPA referral — Jason Tanner', nextEvent:'Strategy meeting Apr 11, 10:00 AM'},
-    enrolled:'2026-03-28', lastActivity:'Today',
-    emailDraft:`Hi Barbara,\n\nJason Tanner mentioned you're approaching close on the Keene Logistics sale — congratulations on reaching that milestone.\n\nThe 90-day window around a transaction is critical for tax positioning, investment structure, and income planning. We work exclusively with owners at this stage to make sure the planning matches the moment.\n\nLooking forward to our meeting on April 11th.\n\nBest,\nYour Name`,
+    signals:{estimatedAssets:'$14M (pending close)', ageRange:'58–61', relationship:'CPA referral — Jason Tanner', nextEvent:`Strategy meeting ${_demoDateStr(5)}, 10:00 AM`},
+    enrolled:_demoIsoDate(-10), lastActivity:'Today',
+    emailDraft:`Hi Barbara,\n\nJason Tanner mentioned you're approaching close on the Keene Logistics sale — congratulations on reaching that milestone.\n\nThe 90-day window around a transaction is critical for tax positioning, investment structure, and income planning. We work exclusively with owners at this stage to make sure the planning matches the moment.\n\nLooking forward to our meeting on ${_demoLongDateStr(5)}.\n\nBest,\nYour Name`,
     activityLog:[
-      {type:'CPA Referral',   date:'2026-03-28', note:'Jason Tanner warm intro — urgent'},
-      {type:'Call',           date:'2026-03-30', note:'Strong call — very motivated'},
-      {type:'Meeting Booked', date:'2026-04-02', note:'Confirmed Apr 11 @ 10AM'},
+      {type:'CPA Referral',   date:_demoIsoDate(-10), note:'Jason Tanner warm intro — urgent'},
+      {type:'Call',           date:_demoIsoDate(-6),  note:'Strong call — very motivated'},
+      {type:'Meeting Booked', date:_demoIsoDate(-1),  note:`Confirmed ${_demoDateStr(5)} @ 10AM`},
     ]
   },
 

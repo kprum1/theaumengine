@@ -665,7 +665,7 @@ function pageLeadScoreboard() {
       <div class="empty-state-sub">Try clearing your filters or switching to Needs Data to view prospects still in research.</div>
       <button class="btn btn-primary" style="margin-top:14px" onclick="activeFilters.niche='all';activeFilters.enrichment='all';setFilter('status','all');navigate('lead-scoreboard')">Clear Filter</button>
     </div>`:`
-    <div class="table-wrap">
+    <div class="table-wrap sb-desktop-table">
       <table class="data-table">
         <thead>
           <tr>
@@ -743,6 +743,57 @@ function pageLeadScoreboard() {
           }).join('')}
         </tbody>
       </table>
+    </div>
+    <div id="scoreboard-mobile-cards" class="sb-mobile-cards">
+      ${pageList.map((p,i)=>{
+        const e    = getEnrichment(p.id);
+        const sigs = getEnrichmentSignals(e);
+        const hvLabel = p.homeValue
+          ? `$${p.homeValue>=1000000?(p.homeValue/1000000).toFixed(1)+'M':(p.homeValue/1000).toFixed(0)+'K'}`
+          : '';
+        return `
+      <div class="sb-mobile-card" onclick="openDrawer('${p.id}')">
+        <div class="sb-mobile-card-top">
+          <div class="sb-mobile-card-id">
+            <span style="font-family:'JetBrains Mono',monospace;font-size:11px;font-weight:800;color:var(--text-muted);flex-shrink:0">#${pageStart+i+1}</span>
+            <div class="queue-avatar ${getAvatarClass(p.lastName || p.company || '')}" style="width:30px;height:30px;font-size:10.5px;border-radius:7px;flex-shrink:0">${getInitials(p.firstName,p.lastName,p.company)}</div>
+            <div style="min-width:0">
+              <div class="sb-mobile-card-name">${getDisplayName(p)}</div>
+              <div class="sb-mobile-card-sub">${[p.title,p.company].filter(Boolean).join(' · ') || p.niche || ''}</div>
+            </div>
+          </div>
+          <div style="flex-shrink:0">${getStatusPill(p.status)}</div>
+        </div>
+        <div class="sb-mobile-card-meta">
+          <span class="tag">${p.niche}</span>
+          <div class="esig-grid" title="${sigs.count}/4 signals enriched">
+            <span class="esig-dot-sm ${sigs.wealth    ? 'esig-wealth'    : 'esig-empty'}"></span>
+            <span class="esig-dot-sm ${sigs.liquidity ? 'esig-liquidity' : 'esig-empty'}"></span>
+            <span class="esig-dot-sm ${sigs.contact   ? 'esig-contact'   : 'esig-empty'}"></span>
+            <span class="esig-dot-sm ${sigs.court     ? 'esig-court'     : 'esig-empty'}"></span>
+          </div>
+          ${p.phone ? `<span style="font-size:9px;font-weight:700;color:var(--emerald);background:rgba(52,211,153,0.12);border-radius:4px;padding:1px 5px">📞 NPI</span>` : ''}
+          ${hvLabel ? `<span style="font-size:10.5px;font-weight:700;color:${p.homeValue>=2000000?'var(--emerald)':'var(--text-secondary)'};margin-left:auto">🏠 ${hvLabel}</span>` : ''}
+        </div>
+        <div class="sb-mobile-card-scores">
+          <div class="sb-mobile-score-item"><span class="sb-mobile-score-lbl">Fit</span><span class="sb-mobile-score-val" style="color:#60a5fa">${p.fitScore || 0}</span></div>
+          <div class="sb-mobile-score-item"><span class="sb-mobile-score-lbl">Timing</span><span class="sb-mobile-score-val" style="color:#a78bfa">${p.timingScore || 0}</span></div>
+          <div class="sb-mobile-score-item"><span class="sb-mobile-score-lbl">Priority</span><span class="sb-mobile-score-val" style="color:#34d399">${p.priorityScore || 0}</span></div>
+        </div>
+        <div class="sb-mobile-card-foot" onclick="event.stopPropagation()">
+          <div style="font-size:10.5px;color:var(--text-muted);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+            <strong style="color:var(--text-secondary)">${p.assignedRep || 'Unassigned'}</strong> · ${p.lastActivity || '—'}
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
+            <div class="fb-inline">
+              <button class="fb-btn-sm ${(FEEDBACK_STORE[p.id]==='up')?'fb-active-up':''}" onclick="saveFeedback('${p.id}','up')" title="Quality lead">👍</button>
+              <button class="fb-btn-sm ${(FEEDBACK_STORE[p.id]==='down')?'fb-active-down':''}" onclick="saveFeedback('${p.id}','down')" title="Poor fit">👎</button>
+            </div>
+            <button class="btn btn-ghost" style="font-size:11px;padding:4px 10px" onclick="openDrawer('${p.id}')">View</button>
+          </div>
+        </div>
+      </div>`;
+      }).join('')}
     </div>`}
     ${totalPages > 1 ? `
     <div style="display:flex;align-items:center;justify-content:space-between;margin-top:16px;padding:12px 16px;background:var(--bg-card);border:1px solid var(--border-default);border-radius:12px">
@@ -904,7 +955,9 @@ function pageNurtureBooking() {
   const colMap = {};
   PIPELINE_COLUMNS.forEach(c=>{colMap[c]=[];});
   PROSPECTS.forEach(p=>{(colMap[p.status]||colMap['New']).push(p);});
-  const upcoming = PROSPECTS.filter(p=>['Booked','Meeting Requested'].includes(p.status));
+  const bookedList = PROSPECTS.filter(p => p.status === 'Booked');
+  const reqList    = PROSPECTS.filter(p => p.status === 'Meeting Requested');
+  const upcoming   = [...bookedList, ...reqList];
 
   return `
   <div class="page-header">
@@ -979,8 +1032,8 @@ function pageNurtureBooking() {
       </div>
     </div>
     <div style="margin-top:20px">
-      <div class="section-header"><div class="section-title"><div class="section-title-dot"></div>Upcoming Meetings (${upcoming.length})</div></div>
-      <div class="table-wrap">
+      <div class="section-header"><div class="section-title"><div class="section-title-dot"></div>Upcoming Meetings (${bookedList.length} Confirmed · ${reqList.length} Requested)</div></div>
+      <div class="table-wrap sb-desktop-table">
         <table class="data-table">
           <thead><tr><th>Prospect</th><th>Niche</th><th>Meeting Date</th><th>Rep</th><th>Status</th><th>Action</th></tr></thead>
           <tbody>
@@ -1000,14 +1053,103 @@ function pageNurtureBooking() {
   </div>`;
 }
 
+const NICHE_HYPOTHESES = {
+  'aircraft-owners': [
+    'Aviation entity structure, bonus depreciation & Part 91 vs. 135 tax posture may need review',
+    'Hull, excess liability & trust ownership gaps could expose personal net worth',
+    'Operating/maintenance liquidity reserves vs. invested capital may be out of balance',
+    'Aircraft asset & business-exit succession may not be coordinated into one estate plan',
+  ],
+  'yacht-owners': [
+    'Maritime holding structure, sales/use tax & charter offset posture may need review',
+    'Marine excess liability & crew risk coverage could leave personal assets exposed',
+    'Annual carrying-cost liquidity vs. portfolio yield may be dragging total return',
+    'Lifestyle asset succession and estate documentation may need a fresh review',
+  ],
+  'business-owners': [
+    'Business equity concentration & pre-exit tax structuring (QSBS / installment / earnout) may be unaddressed',
+    'Buy-sell agreement, valuation & key-person succession timeline may need stress-testing',
+    'Tax-efficient cash extraction (cash balance / defined benefit / 401k) could be underutilized',
+    'Post-exit income replacement and estate legacy plan may not be modeled yet',
+  ],
+  'charity-board-members': [
+    'Donor-Advised Fund (DAF) or appreciated-stock bunching could replace less efficient cash giving',
+    'Charitable Remainder / Lead Trust (CRT/CLT) income & tax-offset options may be untapped',
+    'Concentrated-position diversification could be paired with philanthropic tax deductions',
+    'Family heir legacy and foundation/board giving goals may need formal alignment',
+  ],
+  'inheritance': [
+    'Step-up in cost basis & inherited IRA 10-year RMD tax-bracket planning may need immediate attention',
+    'Sudden-wealth liquidity pacing & avoiding premature illiquid commitments is critical',
+    'Estate/trust administration and beneficiary designations may have gaps',
+    'Integrating inherited assets into a coordinated long-term income & risk plan is likely missing',
+  ],
+  'physicians': [
+    'Practice buy-in/out terms and real estate entity separation may not be optimized',
+    'Own-occupation disability & malpractice/asset-protection layers may have coverage gaps',
+    'High marginal tax bracket could benefit from cash-balance / defined-benefit deferral',
+    'Late-start retirement catch-up and debt/practice-loan payoff sequencing need modeling',
+  ],
+  'henrys': [
+    'RSU / ISO / ESPP concentration & supplemental withholding/AMT surprises may be building up',
+    'High W-2 cash flow often lacks an automated, tax-aware savings rate',
+    'Backdoor Roth / mega-backdoor 401(k) and tax-bracket arbitrage may be underutilized',
+    'Near-term liquidity goals vs. long-term compounding need a clear allocation boundary',
+  ],
+  'ai-displaced-executives': [
+    'Severance, equity-vesting cliff, 90-day ISO exercise & COBRA deadlines require urgent triage',
+    'Transition cash-flow bridge & lower-bracket Roth conversion window may be open right now',
+    'Concentrated former-employer stock may need a disciplined diversification schedule',
+    'Legacy 401(k) & deferred compensation payouts should be consolidated and tax-sequenced',
+  ],
+  'law-partners': [
+    'K-1 / quarterly estimated tax volatility & uneven partner draws complicate cash flow',
+    'Partnership capital buy-in/buyout & mandatory retirement funding need coordinated liquidity',
+    'Personal liability/umbrella and asset-protection titling may need tightening',
+    'High partner income may not be systematically converting into diversified after-tax wealth',
+  ],
+  'c-suite-executives': [
+    '10b5-1 / blackout-window concentrated stock diversification may be overdue',
+    'NQDC / deferred compensation payout schedule & tax-bracket stacking need modeling',
+    'Executive benefits & supplemental disability/life insurance gaps often go unreviewed',
+    'Pre-retirement liquidity timing and estate/gifting strategy could be optimized',
+  ],
+  'dentists': [
+    'Practice valuation, associate buy-in or DSO transition timing may need stress-testing',
+    'Own-occupation disability & business overhead expense coverage may have gaps',
+    'S-corp comp vs. Section 179 & cash-balance retirement plan limits could be optimized',
+    'Personal net worth may be over-concentrated in the practice and dental real estate',
+  ],
+  'high-earning-tradesman': [
+    'Irregular project cash flow & quarterly tax-reserve discipline may be creating cash crunches',
+    'S-corp / entity structure & equipment Section 179 vs. retirement funding need balancing',
+    'Key-person & disability protection for owner-operator income may be missing',
+    'Building liquid wealth outside the operating business is key to an eventual exit',
+  ],
+  're-developers': [
+    '1031 exchange / Opportunity Zone deadlines and capital-gains deferral timing may be approaching',
+    'Net worth may be heavily concentrated in illiquid projects vs. flexible liquid reserves',
+    'Partnership/syndication buyouts & debt refinancing exposure need stress-testing',
+    'Entity-level estate planning & step-up basis structuring across LLCs may need a fresh review',
+  ],
+  'pro-athletes': [
+    'Compressed peak-earning window & multi-state "jock tax" residency planning need tight coordination',
+    'Signing-bonus / endorsement liquidity should be protected from illiquid private-deal traps',
+    'Post-career income bridge & league pension/401(k) benefits need a 30-year model',
+    'Asset-protection trusts and family/entourage financial boundaries may need formal structure',
+  ],
+};
+
 function pageMeetingPrep() {
-  const upcoming = PROSPECTS.filter(x=>['Booked','Meeting Requested'].includes(x.status));
-  // Only show a dossier if there is an active meeting selection OR a booked lead.
+  const confirmed = PROSPECTS.filter(x=>x.status==='Booked');
+  const requested = PROSPECTS.filter(x=>x.status==='Meeting Requested');
+  const upcoming  = [...confirmed, ...requested];
+  // Only show a dossier if there is an active meeting selection OR a booked/requested lead.
   // NEVER fall back to PROSPECTS[0] — that created a confusing state where a full
   // dossier rendered even with 0 booked meetings.
   const p = activeMeetingProspect && ['Booked','Meeting Requested'].includes(activeMeetingProspect.status)
     ? activeMeetingProspect
-    : PROSPECTS.find(x=>['Booked','Meeting Requested'].includes(x.status)) || null;
+    : (confirmed[0] || requested[0] || null);
   if (!p && upcoming.length === 0) return `
   <div class="page-header">
     <div class="page-header-left"><div class="page-title">Meetings</div>
@@ -1044,7 +1186,7 @@ function pageMeetingPrep() {
   // upcoming is already defined at function top — no redeclaration needed
 
 
-  const upcomingHTML = upcoming.map(x => {
+  const renderMeetingList = (arr) => arr.map(x => {
     const xSig  = (x.signals && typeof x.signals === 'object') ? x.signals : {};
     const xNext = xSig.nextEvent || x.lastActivity || 'Meeting scheduled';
     return `<div class="queue-item" style="margin-bottom:6px;${x.id===p.id?'border-color:var(--blue);background:rgba(96,165,250,0.06)':''}" onclick="setActiveMeeting('${x.id}')">
@@ -1053,6 +1195,8 @@ function pageMeetingPrep() {
       ${getStatusPill(x.status)}
     </div>`;
   }).join('');
+  const confirmedHTML = renderMeetingList(confirmed);
+  const requestedHTML = renderMeetingList(requested);
 
   const reasonTagsHTML = reasonCodes.length
     ? reasonCodes.map(r=>`<span class="reason-tag">${r}</span>`).join('')
@@ -1065,7 +1209,15 @@ function pageMeetingPrep() {
     `What is top of mind right now as you navigate ${niche ? niche.toLowerCase() + ' decisions' : 'your current priorities'}?`
   ].map((q,i)=>`<div style="padding:8px 10px;background:var(--bg-elevated);border-radius:6px;font-size:12px;color:var(--text-secondary);margin-bottom:5px;line-height:1.6">${i+1}. ${q}</div>`).join('');
 
-  const planningGaps = ['Hypothesis: No single coordinated strategy across all asset classes','Hypothesis: Succession, exit, or retirement timeline may need stress-testing','Hypothesis: Tax positioning and liquidity timing could be optimized','Hypothesis: Estate and legacy documentation may need a fresh review']
+  const defaultHypotheses = [
+    'No single coordinated strategy across all asset classes',
+    'Succession, exit, or retirement timeline may need stress-testing',
+    'Tax positioning and liquidity timing could be optimized',
+    'Estate and legacy documentation may need a fresh review',
+  ];
+  const nicheKey = (p.nicheId || '').toLowerCase().trim();
+  const hypothesesList = NICHE_HYPOTHESES[nicheKey] || defaultHypotheses;
+  const planningGaps = hypothesesList
     .map((g,i)=>`<div class="signal-row"><span class="signal-label">Hypothesis ${i+1}</span><span class="signal-value">${g.replace(/^Hypothesis:\s*/,'')}</span></div>`).join('');
 
   return `
@@ -1080,9 +1232,10 @@ function pageMeetingPrep() {
   <div class="section">
     <div class="grid-12">
       <div>
-        <div class="section-header"><div class="section-title"><div class="section-title-dot"></div>Select Meeting (${upcoming.length})</div></div>
-        ${upcoming.length===0 ? `<div class="empty-state"><div class="empty-state-icon">📅</div><div class="empty-state-title">No meetings booked yet</div><div class="empty-state-sub">Book meetings in Nurture &amp; Booking to prep here.</div></div>` : ''}
-        ${upcomingHTML}
+        <div class="section-header"><div class="section-title"><div class="section-title-dot" style="background:var(--emerald)"></div>Confirmed Meetings (${confirmed.length})</div></div>
+        ${confirmed.length===0 ? `<div style="padding:10px 12px;font-size:11.5px;color:var(--text-muted);background:var(--bg-elevated);border-radius:8px;margin-bottom:14px">No confirmed meetings yet — confirm a requested time below.</div>` : `<div style="margin-bottom:16px">${confirmedHTML}</div>`}
+        <div class="section-header"><div class="section-title"><div class="section-title-dot" style="background:var(--amber)"></div>Requested / Pending Confirm (${requested.length})</div></div>
+        ${requested.length===0 ? `<div style="padding:10px 12px;font-size:11.5px;color:var(--text-muted);background:var(--bg-elevated);border-radius:8px">No pending meeting requests.</div>` : requestedHTML}
       </div>
       <div>
         <div class="agent-thinking" style="margin-bottom:12px">
@@ -2446,7 +2599,7 @@ function pageWholesalerPipeline() {
 
   <div class="section">
     <div class="section-header"><div class="section-title"><div class="section-title-dot"></div>Relationship &amp; Product Tracker (${list.length})</div></div>
-    <div class="table-wrap">
+    <div class="table-wrap sb-desktop-table">
       <table class="data-table">
         <thead>
           <tr><th>Advisor / Firm</th><th>Channel</th><th>Stage</th><th>Products Discussed</th><th>Notes</th><th>Actions</th></tr>
