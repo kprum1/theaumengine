@@ -1307,3 +1307,31 @@ exports.getAdminDashboardData = onCall({ enforceAppCheck: false }, async (req) =
   };
 });
 
+// ═══════════════════════════════════════════════════════════════════════════
+// AGENT 10: syncWholesalerPipeline — Cross-Device Wholesaler Pipeline Sync
+// ═══════════════════════════════════════════════════════════════════════════
+exports.syncWholesalerPipeline = onCall({ enforceAppCheck: false }, async (req) => {
+  if (!req.auth) {
+    throw new functions.https.HttpsError('unauthenticated', 'Authentication required.');
+  }
+  const callerEmail = (req.auth.token.email || '').toLowerCase();
+  const isOp = ['kosal@fin-tegration.com', 'kprum1@gmail.com', 'kerby@kerbyandcristina.com'].includes(callerEmail);
+  if (!isOp) {
+    throw new functions.https.HttpsError('permission-denied', 'Operator access required.');
+  }
+
+  const ref = db.collection('wholesaler_pipeline').doc('operator_board');
+  const { action, items } = req.data || {};
+  if (action === 'save' && Array.isArray(items)) {
+    await ref.set({
+      items,
+      updatedAt: new Date().toISOString(),
+      updatedBy: callerEmail,
+    }, { merge: true });
+    return { ok: true, count: items.length };
+  }
+
+  const snap = await ref.get();
+  return { ok: true, items: snap.exists ? (snap.data().items || []) : null };
+});
+

@@ -2370,6 +2370,7 @@ function pageTermsOfService() {
 // WHOLESALER & FIRM RELATIONSHIP PIPELINE (OPERATOR ONLY)
 // =====================================
 function pageWholesalerPipeline() {
+  if (typeof _hydrateWholesalerPipeline === 'function') _hydrateWholesalerPipeline();
   const list = typeof _loadWholesalerPipeline === 'function' ? _loadWholesalerPipeline() : [];
   const meetingsSet = list.filter(x => ['Meeting Set','Products Discussed','Products Sold'].includes(x.stage)).length;
   const discussed   = list.filter(x => ['Products Discussed','Products Sold'].includes(x.stage)).length;

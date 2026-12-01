@@ -426,18 +426,22 @@ async function bootstrapUserData(uid) {
   }
 
   // Load user profile sub-docs — failures are non-fatal
-  let nicheProfile = null, nicheAnswers = {}, icpConfig = null, advisorProfile = null;
+  let nicheProfile = null, nicheAnswers = {}, icpConfig = null, advisorProfile = null, notes = null, weeklyCommitments = null;
   try {
-    const [profileSnap, answersSnap, icpSnap, apSnap] = await Promise.all([
+    const [profileSnap, answersSnap, icpSnap, apSnap, notesSnap, wcSnap] = await Promise.all([
       _userDoc(uid, 'nicheProfile').get().catch(() => ({ exists: false })),
       _userDoc(uid, 'nicheAnswers').get().catch(() => ({ exists: false })),
       _userDoc(uid, 'icpConfig').get().catch(() => ({ exists: false })),
       _userDoc(uid, 'advisorProfile').get().catch(() => ({ exists: false })),
+      _userDoc(uid, 'notes').get().catch(() => ({ exists: false })),
+      _userDoc(uid, 'weeklyCommitments').get().catch(() => ({ exists: false })),
     ]);
-    nicheProfile   = profileSnap.exists  ? profileSnap.data()              : null;
-    nicheAnswers   = answersSnap.exists  ? (answersSnap.data().answers||{}) : {};
-    icpConfig      = icpSnap.exists      ? icpSnap.data()                   : null;
-    advisorProfile = apSnap.exists       ? apSnap.data()                    : null;
+    nicheProfile      = profileSnap.exists ? profileSnap.data()              : null;
+    nicheAnswers      = answersSnap.exists ? (answersSnap.data().answers||{}) : {};
+    icpConfig         = icpSnap.exists     ? icpSnap.data()                   : null;
+    advisorProfile    = apSnap.exists      ? apSnap.data()                    : null;
+    notes             = notesSnap.exists   ? (notesSnap.data().notes || {})   : null;
+    weeklyCommitments = wcSnap.exists      ? (wcSnap.data().state || {})      : null;
   } catch(e) {
     console.warn('[db.js] bootstrapUserData: user sub-docs failed (non-fatal):', e.message);
   }
@@ -445,7 +449,21 @@ async function bootstrapUserData(uid) {
   // fetchAdvisorLeadCount fires non-blocking — count KPI is nice-to-have, never blocks leads
   try { fetchAdvisorLeadCount(uid).catch(() => {}); } catch(e) {}
 
-  return { nicheProfile, nicheAnswers, icpConfig, advisorProfile, assignedLeads };
+  return { nicheProfile, nicheAnswers, icpConfig, advisorProfile, notes, weeklyCommitments, assignedLeads };
+}
+
+async function saveNotesToFirestore(uid, notesMap) {
+  if (!uid || !_userDoc(uid, 'notes')) return;
+  try {
+    await _userDoc(uid, 'notes').set({ notes: notesMap || {}, updatedAt: new Date().toISOString() }, { merge: true });
+  } catch(e) { console.warn('[db.js] saveNotesToFirestore failed:', e.message); }
+}
+
+async function saveWeeklyCommitmentsToFirestore(uid, state) {
+  if (!uid || !_userDoc(uid, 'weeklyCommitments')) return;
+  try {
+    await _userDoc(uid, 'weeklyCommitments').set({ state: state || {}, updatedAt: new Date().toISOString() }, { merge: true });
+  } catch(e) { console.warn('[db.js] saveWeeklyCommitmentsToFirestore failed:', e.message); }
 }
 
 

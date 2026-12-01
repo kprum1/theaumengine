@@ -111,6 +111,17 @@ function initWithUserData(data) {
   if (data.advisorProfile) {
     window._advisorProfile = data.advisorProfile;
   }
+  // Hydrate Pre-Meeting Notes & Weekly Coaching Commitments from Firestore
+  if (data.notes && typeof NOTES_STORE !== 'undefined') {
+    Object.assign(NOTES_STORE, data.notes);
+    try { localStorage.setItem('aumEngineNotes', JSON.stringify(NOTES_STORE)); } catch(e){}
+  }
+  if (data.weeklyCommitments) {
+    try {
+      const localWC = JSON.parse(localStorage.getItem('aumWeeklyCommitments') || '{}');
+      localStorage.setItem('aumWeeklyCommitments', JSON.stringify({ ...localWC, ...data.weeklyCommitments }));
+    } catch(e){}
+  }
 
   // ── Phase B: Merge Firestore-assigned leads into PROSPECTS ──────────────
   // Prepend live leads to top of PROSPECTS so they appear first in scoreboard.
@@ -170,6 +181,9 @@ function toggleWeeklyCommitment(key, checked) {
     const state = JSON.parse(localStorage.getItem('aumWeeklyCommitments') || '{}');
     state[key] = !!checked;
     localStorage.setItem('aumWeeklyCommitments', JSON.stringify(state));
+    if (typeof saveWeeklyCommitmentsToFirestore === 'function' && typeof currentUID !== 'undefined' && currentUID) {
+      saveWeeklyCommitmentsToFirestore(currentUID, state).catch(() => {});
+    }
     if (currentPage === 'command-center') renderPage();
   } catch (e) {}
 }
@@ -195,6 +209,23 @@ function _loadWholesalerPipeline() {
 
 function _saveWholesalerPipeline(list) {
   try { localStorage.setItem('aumWholesalerPipeline', JSON.stringify(list)); } catch (e) {}
+  if (typeof firebase !== 'undefined' && typeof firebase.functions === 'function') {
+    firebase.functions().httpsCallable('syncWholesalerPipeline')({ action: 'save', items: list }).catch(() => {});
+  }
+}
+
+let _wsHydrated = false;
+async function _hydrateWholesalerPipeline() {
+  if (_wsHydrated) return;
+  _wsHydrated = true;
+  if (typeof firebase === 'undefined' || typeof firebase.functions !== 'function') return;
+  try {
+    const res = await firebase.functions().httpsCallable('syncWholesalerPipeline')({ action: 'get' });
+    if (res?.data?.items && Array.isArray(res.data.items)) {
+      localStorage.setItem('aumWholesalerPipeline', JSON.stringify(res.data.items));
+      if (currentPage === 'wholesaler-pipeline') renderPage();
+    }
+  } catch (e) { /* non-fatal */ }
 }
 
 function addWholesalerDeal() {
@@ -1709,12 +1740,15 @@ function saveAdvisorProfile() {
   showToast('Routing profile saved — you\'re in the eligibility pool', '✅');
 }
 
-// ===== NOTES PERSISTENCE (localStorage) =====
+// ===== NOTES PERSISTENCE (localStorage + Firestore) =====
 function saveNotes(prospectId) {
   const ta = document.getElementById('meeting-notes-'+prospectId);
   if (!ta) return;
   NOTES_STORE[prospectId] = ta.value;
   try { localStorage.setItem('aumEngineNotes', JSON.stringify(NOTES_STORE)); } catch(e){}
+  if (typeof saveNotesToFirestore === 'function' && typeof currentUID !== 'undefined' && currentUID) {
+    saveNotesToFirestore(currentUID, NOTES_STORE).catch(() => {});
+  }
   showToast('Notes saved to prospect file','✅');
 }
 
