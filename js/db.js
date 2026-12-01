@@ -156,10 +156,24 @@ async function loadAssignedLeadsFromFirestore(uid) {
 
     const masterLeadsList = cfResult?.leads       || [];
     const assignmentsList = cfResult?.assignments || [];
+    const isOperatorView  = !!cfResult?.operatorView;
 
     if (assignmentsList.length === 0) {
       _diag('advisorMode: 0 assignments returned — advisor has no active leads');
       return [];
+    }
+
+    // For operator pool view (1,000 master_leads with no real lead_assignments doc),
+    // hydrate operator-specific status overrides from users/{uid}/data/operatorLeadStatuses.
+    let operatorStatuses = {};
+    if (isOperatorView) {
+      try {
+        const uid = _getUid();
+        if (uid) {
+          const opStatSnap = await _getDB().collection('users').doc(uid).collection('data').doc('operatorLeadStatuses').get();
+          if (opStatSnap.exists) operatorStatuses = opStatSnap.data()?.statuses || {};
+        }
+      } catch (e) { console.warn('[db.js] operatorLeadStatuses load failed:', e); }
     }
 
     // Build master_leads lookup
@@ -234,13 +248,13 @@ async function loadAssignedLeadsFromFirestore(uid) {
         nicheId:       a.nicheId  || lead.nicheId  || 'n0',
         assets:        a.assets   || lead.estimatedAUM || lead.assets || '$1M+',
 
-        // Pipeline state — preserve lead_assignments status over master_leads.status
-        status:        a.advisorStatus || a.status || lead.status || 'New',
+        // Pipeline state — preserve operator overrides, then lead_assignments status over master_leads.status
+        status:        (isOperatorView && operatorStatuses[a.masterLeadId || aDoc.id]?.status) || a.advisorStatus || a.status || lead.status || 'New',
         assignedRep:   'You',
         assignedAt:    a.assignedAt || lead.assignedAt || null,
-        updatedAt:     a.updatedAt  || lead.updatedAt  || null,
-        lastActivity:  (a.updatedAt || a.assignedAt)
-                         ? new Date(a.updatedAt || a.assignedAt).toLocaleDateString('en-US',{month:'short',day:'numeric'})
+        updatedAt:     (isOperatorView && operatorStatuses[a.masterLeadId || aDoc.id]?.updatedAt) || a.updatedAt || lead.updatedAt || null,
+        lastActivity:  ((isOperatorView && operatorStatuses[a.masterLeadId || aDoc.id]?.updatedAt) || a.updatedAt || a.assignedAt)
+                         ? new Date((isOperatorView && operatorStatuses[a.masterLeadId || aDoc.id]?.updatedAt) || a.updatedAt || a.assignedAt).toLocaleDateString('en-US',{month:'short',day:'numeric'})
                          : 'Today',
 
         // Source badge
@@ -273,7 +287,8 @@ async function loadAssignedLeadsFromFirestore(uid) {
         signals:       lead.signals    || a.signals          || [],
 
         // Metadata for write-back
-        _fromFirestore: true,
+        _fromFirestore:  true,
+        _isOperatorPool: isOperatorView,
       };
 
       // Seed ENRICHMENT_STORE from Firestore enrichment sub-object so getEnrichment()
@@ -318,6 +333,21 @@ async function loadAssignedLeadsFromFirestore(uid) {
 
 
 // Write lead status change back to Firestore — lead_assignments (Layer 1 / legacy)
+async function saveOperatorLeadStatus(leadId, newStatus) {
+  const uid = _getUid();
+  if (!uid || !leadId) return;
+  try {
+    await _getDB().collection('users').doc(uid).collection('data').doc('operatorLeadStatuses').set({
+      statuses: {
+        [leadId]: {
+          status:    newStatus,
+          updatedAt: new Date().toISOString(),
+        },
+      },
+    }, { merge: true });
+  } catch(e) { console.warn('[db.js] saveOperatorLeadStatus failed:', e); }
+}
+
 async function updateLeadStatusInFirestore(assignmentId, newStatus) {
   if (!assignmentId) return;
   try {

@@ -1181,7 +1181,11 @@ function setProspectStatus(id, newStatus) {
 
   // 3 — Firestore write-back (non-blocking, routed to correct collection)
   if (p._fromFirestore && p.assignmentId) {
-    if (p._fromAlAssignment) {
+    if (p._isOperatorPool) {
+      if (typeof saveOperatorLeadStatus === 'function') {
+        saveOperatorLeadStatus(p.masterLeadId || p.assignmentId, newStatus).catch(() => {});
+      }
+    } else if (p._fromAlAssignment) {
       // Routing-engine lead → al_assignments
       if (typeof updateAlAssignmentStatus === 'function') {
         updateAlAssignmentStatus(p.assignmentId, newStatus).catch(() => {});
