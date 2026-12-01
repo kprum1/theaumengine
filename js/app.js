@@ -240,6 +240,9 @@ function addWholesalerDeal() {
   _saveWholesalerPipeline(list);
   showToast('Relationship added to Wholesaler Pipeline', '✅');
   renderPage();
+  window.scrollTo(0, 0);
+  const mainScroll = document.getElementById('main-content');
+  if (mainScroll) mainScroll.scrollTop = 0;
 }
 
 function advanceWholesalerStage(id) {
@@ -259,6 +262,9 @@ function removeWholesalerDeal(id) {
   const list = _loadWholesalerPipeline().filter(x => x.id !== id);
   _saveWholesalerPipeline(list);
   renderPage();
+  window.scrollTo(0, 0);
+  const mainScroll = document.getElementById('main-content');
+  if (mainScroll) mainScroll.scrollTop = 0;
 }
 
 function toggleMobileSidebar(force) {
@@ -315,6 +321,9 @@ function navigate(page) {
   }
 
   renderPage();
+  window.scrollTo(0, 0);
+  const mainScroll = document.getElementById('main-content');
+  if (mainScroll) mainScroll.scrollTop = 0;
 }
 
 function renderPage() {
@@ -347,6 +356,7 @@ function renderPage() {
   div.innerHTML = (pageMap[currentPage] || pageCommandCenter)();
   main.appendChild(div);
   bindPageEvents();
+  if (typeof _updateNavAlertBadge === 'function') _updateNavAlertBadge();
   // After DOM is ready, load admin data if on admin page
   if (currentPage === 'admin-dashboard' && typeof renderAdminDashboard === 'function') {
     renderAdminDashboard();
@@ -867,6 +877,9 @@ function resetNicheWizard() {
     clearNicheDataFromFirestore(currentUID);
   }
   renderPage();
+  window.scrollTo(0, 0);
+  const mainScroll = document.getElementById('main-content');
+  if (mainScroll) mainScroll.scrollTop = 0;
 }
 
 function viewSavedProfile() {
@@ -2362,18 +2375,21 @@ function bindPageEvents() {
   _updateNicheBadge();
 }
 
-// Updates the red "3" badge on Command Center nav item to reflect ALERTS.length
+// Updates the badge on Today nav item to reflect live Needs Attention count
 function _updateNavAlertBadge() {
   const badge = document.getElementById('nav-cmd-badge');
   if (!badge) return;
-  const count = (typeof ALERTS !== 'undefined' && Array.isArray(ALERTS)) ? ALERTS.length : 0;
-  const tooltipText = `${count} alert${count !== 1 ? 's' : ''} requiring your attention — hot leads, stale follow-ups, and booking opportunities`;
+  const count = (typeof PROSPECTS !== 'undefined' && Array.isArray(PROSPECTS))
+    ? PROSPECTS.filter(p => p.status === 'Engaged' || p.status === 'Meeting Requested').length
+    : 0;
+  const tooltipText = `${count} item${count !== 1 ? 's' : ''} needing your attention`;
   if (count > 0) {
     badge.textContent = count;
-    badge.title = tooltipText;                  // native browser tooltip
-    badge.setAttribute('data-tooltip', tooltipText); // CSS tooltip (C18-4 fix)
+    badge.title = tooltipText;
+    badge.setAttribute('data-tooltip', tooltipText);
     badge.style.display = '';
   } else {
+    badge.textContent = '0';
     badge.style.display = 'none';
   }
 }

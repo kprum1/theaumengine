@@ -316,6 +316,7 @@ body.app-mode {
 /* ===== Main Content ===== */
 .main-content {
   flex: 1;
+  min-width: 0;
   overflow-y: auto;
   overflow-x: hidden;
   position: relative;
@@ -424,6 +425,7 @@ body.app-mode {
 .btn {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
   padding: 7px 14px;
   border-radius: 8px;
@@ -497,7 +499,10 @@ body.app-mode {
   background: var(--bg-card);
   border: 1px solid var(--border-subtle);
   border-radius: 12px;
-  overflow: hidden;
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
 }
 
 .data-table {
@@ -720,8 +725,9 @@ body.app-mode {
   border: 1px solid var(--border-default);
   border-radius: 8px;
   padding: 6px 12px;
-  flex: 1;
-  max-width: 280px;
+  flex: 1 1 220px;
+  min-width: 220px;
+  max-width: 320px;
 }
 .search-input-wrap svg { color: var(--text-muted); width: 14px; height: 14px; flex-shrink: 0; }
 .search-input {
@@ -3673,7 +3679,7 @@ body.app-mode {
 .auth-modal-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(0,0,0,0.7);
+  background: rgba(6, 9, 16, 0.84);
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
   z-index: 1000;
@@ -3689,7 +3695,7 @@ body.app-mode {
   pointer-events: all;
 }
 .auth-modal {
-  background: var(--bg-surface);
+  background: #131620;
   border: 1px solid var(--border-default);
   border-radius: 20px;
   padding: 40px;
@@ -3853,7 +3859,10 @@ body.app-mode {
 .auth-submit-btn:disabled { opacity: 0.6; cursor: not-allowed; transform: none; }
 .auth-footer-links {
   display: flex;
-  justify-content: center;
+  justify-content: space-between;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
 }
 .auth-forgot-link {
   background: none;
@@ -4260,5 +4269,13 @@ details#today-weekly-tools[open] .today-tools-chevron {
   .top5-actions .today-btn-sm {
     flex: 1;
     justify-content: center;
+  }
+  .filters-bar {
+    padding: 0 14px 12px;
+  }
+  .search-input-wrap {
+    flex: 1 1 100%;
+    min-width: 0;
+    max-width: 100%;
   }
 }

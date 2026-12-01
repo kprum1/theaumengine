@@ -36,7 +36,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="css/main.css?v=16" />
+  <link rel="stylesheet" href="css/main.css?v=17" />
   <!-- Service Worker — enables Chrome PWA install prompt. Passthrough only, no offline caching. -->
   <script>
     if ('serviceWorker' in navigator) {
@@ -562,7 +562,7 @@
       <a href="#" class="nav-item active" data-page="command-center" id="nav-command-center">
         <svg viewBox="0 0 20 20" fill="none"><rect x="2" y="2" width="7" height="7" rx="1.5" fill="currentColor" opacity="0.9"/><rect x="11" y="2" width="7" height="7" rx="1.5" fill="currentColor" opacity="0.5"/><rect x="2" y="11" width="7" height="7" rx="1.5" fill="currentColor" opacity="0.5"/><rect x="11" y="11" width="7" height="7" rx="1.5" fill="currentColor" opacity="0.3"/></svg>
         Today
-        <span class="nav-badge" id="nav-cmd-badge" title="Active items needing your attention">3</span>
+        <span class="nav-badge" id="nav-cmd-badge" style="display:none" title="Active items needing your attention">0</span>
       </a>
       <a href="#" class="nav-item" data-page="lead-scoreboard" id="nav-lead-scoreboard">
         <svg viewBox="0 0 20 20" fill="none"><path d="M4 14l4-4 3 3 5-7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><rect x="2" y="2" width="16" height="16" rx="2" stroke="currentColor" stroke-width="1.2" opacity="0.4"/></svg>
@@ -639,7 +639,7 @@
 
     <div class="sidebar-footer">
       <div class="rep-card" id="user-chip" onclick="openAccountModal()" style="cursor:pointer;transition:background 0.15s" title="Manage your account">
-        <div class="rep-avatar" id="user-avatar">BN</div>
+        <div class="rep-avatar" id="user-avatar">··</div>
         <div class="rep-info">
           <span class="rep-name" id="user-display-name">Pilot User</span>
           <span class="rep-role" id="user-display-email">Loading…</span>
@@ -813,11 +813,11 @@
 <script src="js/outreach_controller.js?v=20260416a"></script>
 <script src="js/ed_intake_engine.js?v=20260416b"></script>
 <script src="js/planning_agent.js?v=20260408e"></script>
-<script src="js/pages.js?v=20261130i"></script>
+<script src="js/pages.js?v=20261130j"></script>
 <script src="js/onboarding.js?v=20261130d"></script>
 <script src="js/sentinel.js?v=20260415a"></script>
-<script src="js/app.js?v=20261130h"></script>
-<script src="js/auth.js?v=20261130d"></script>
+<script src="js/app.js?v=20261130i"></script>
+<script src="js/auth.js?v=20261130e"></script>
 <script>
 // C23-1: Path-based deep link handler for /privacy and /terms
 // Firebase hosting rewrites all paths to index.html (SPA mode).

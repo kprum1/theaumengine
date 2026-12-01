@@ -707,10 +707,10 @@ function pageLeadScoreboard() {
                 th('Timing',   'timing'),
                 th('Priority', 'priority'),
                 th('Status',   'status'),
-                th('Home Value','homeValue', 'style="min-width:90px"'),
-                th('Rep / Activity', '', 'style="min-width:120px"'),
-                th('Rate',     '', 'style="min-width:72px"'),
-                th('Action',   '', 'style="min-width:60px"'),
+                th('Home Value','homeValue', 'style="min-width:80px"'),
+                th('Rep / Activity', '', 'style="min-width:100px"'),
+                th('Rate',     '', 'style="min-width:60px"'),
+                th('Action',   '', 'style="min-width:54px"'),
               ].join('');
             })()}
           </tr>
@@ -1181,12 +1181,12 @@ function pageMeetingPrep() {
       <div class="empty-state-title">No meetings booked yet</div>
       <div class="empty-state-sub" style="line-height:1.8">
         Once you move a prospect to <strong>Meeting Requested</strong> or <strong>Booked</strong>
-        in Nurture &amp; Booking, their pre-meeting dossier will appear here —
+        in Messages or People, their pre-meeting dossier will appear here —
         complete with discovery questions, planning gaps, and context to walk in sharp.
       </div>
       <div style="display:flex;gap:10px;justify-content:center;margin-top:20px">
-        <button class="btn btn-primary" onclick="navigate('nurture-booking')">→ Open Nurture &amp; Booking</button>
-        <button class="btn btn-secondary" onclick="navigate('lead-scoreboard')">View Lead Scoreboard</button>
+        <button class="btn btn-primary" onclick="navigate('outreach-studio')">→ Open Messages</button>
+        <button class="btn btn-secondary" onclick="navigate('lead-scoreboard')">View People</button>
       </div>
     </div>
   </div>`;

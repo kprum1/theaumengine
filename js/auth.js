@@ -130,11 +130,21 @@ function setAuthLoading(loading) {
 function resetGoogleBtn() { _resetAuthButtons(); }
 
 function updateUserDisplay(user) {
-  // Show user email in sidebar footer
+  // Show user email and dynamic avatar initials in sidebar footer
   const nameEl = document.getElementById('user-display-name');
   const emailEl = document.getElementById('user-display-email');
-  if (nameEl && user) nameEl.textContent = user.displayName || user.email.split('@')[0];
-  if (emailEl && user) emailEl.textContent = user.email;
+  const avatarEl = document.getElementById('user-avatar');
+  if (!user) return;
+  const display = (user.displayName || (user.email ? user.email.split('@')[0] : 'Advisor')).trim();
+  if (nameEl) nameEl.textContent = display;
+  if (emailEl && user.email) emailEl.textContent = user.email;
+  if (avatarEl) {
+    const parts = display.split(/[\s._-]+/).filter(Boolean);
+    const initials = parts.length >= 2
+      ? (parts[0][0] + parts[parts.length - 1][0]).toUpperCase()
+      : display.slice(0, 2).toUpperCase();
+    avatarEl.textContent = initials || 'AD';
+  }
 }
 
 // ===== AUTH STATE LISTENER =====
