@@ -184,6 +184,21 @@ function pageAdminDashboard() {
     </div>
   </div>
 
+  <!-- Pilot Unit-Economics -->
+  <div class="card" style="margin-bottom:20px" id="admin-unit-economics-card">
+    <div class="card-header" style="justify-content:space-between;flex-wrap:wrap;gap:8px">
+      <div>
+        <div class="card-title">💰 Pilot Unit-Economics</div>
+        <div style="font-size:10px;color:var(--text-muted)" id="admin-econ-meta">Per-team delivery, outreach, meetings &amp; cost</div>
+      </div>
+      <button class="btn btn-secondary" style="font-size:11px;padding:5px 14px" onclick="renderUnitEconomics(true)">↻ Refresh</button>
+    </div>
+    <div id="admin-econ-totals" class="admin-econ-totals" style="margin-bottom:14px"></div>
+    <div id="admin-econ-table-wrap">
+      <div class="agent-thinking"><div class="agent-dots"><span>●</span><span>●</span><span>●</span></div>Loading unit economics…</div>
+    </div>
+  </div>
+
   <!-- Advisor Management Panel -->
   <div class="card" style="margin-bottom:20px">
     <div class="card-header" style="justify-content:space-between">
@@ -301,6 +316,7 @@ async function renderAdminDashboard() {
   // Load funnel + outcomes + master leads + governance flags + advisors in parallel
   // (must run even when sessions is empty so panels don't stay stuck on "Loading…")
   renderAdminKPIs();
+  renderUnitEconomics();
   renderAdminOutcomes();
   renderMasterLeadsPool();
   renderGovernanceFlags();
@@ -1126,6 +1142,143 @@ async function resolveAllGovernanceFlags() {
     alert(`Batch resolve failed:\n${e.message}`);
     _govFlagsCache = null;
     renderGovernanceFlags(true);
+  }
+}
+
+// ── Pilot Unit-Economics ───────────────────────────────────────────────────
+function _fmtUsd(val) {
+  const n = Number(val);
+  if (!isFinite(n) || n <= 0) return '$0.00';
+  return '$' + n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+async function renderUnitEconomics(forceRefresh = false) {
+  const totalsEl = document.getElementById('admin-econ-totals');
+  const wrapEl   = document.getElementById('admin-econ-table-wrap');
+  const metaEl   = document.getElementById('admin-econ-meta');
+  if (!wrapEl) return;
+
+  try {
+    const data = await _fetchAdminDashboardData(forceRefresh);
+    const rows = Array.isArray(data.unitEconomics) ? data.unitEconomics : [];
+
+    const totDelivered = rows.reduce((s, r) => s + (r.verifiedDelivered || 0), 0);
+    const totSent      = rows.reduce((s, r) => s + (r.outreachSent || 0), 0);
+    const totReplies   = rows.reduce((s, r) => s + (r.replies || 0), 0);
+    const totBooked    = rows.reduce((s, r) => s + (r.meetingsBooked || 0), 0);
+    const totHeld      = rows.reduce((s, r) => s + (r.meetingsHeld || 0), 0);
+    const totCost      = rows.reduce((s, r) => s + (Number(r.dataCostUsd) || 0), 0);
+    const mtgDenom     = totHeld || totBooked;
+    const blendedMtg   = mtgDenom > 0 ? _fmtUsd(totCost / mtgDenom) : '—';
+
+    if (metaEl) metaEl.textContent = `${rows.length} advisor team${rows.length !== 1 ? 's' : ''} · Updated just now`;
+
+    if (totalsEl) {
+      totalsEl.innerHTML = `
+        <div class="admin-econ-tile">
+          <div class="admin-econ-tile-label">Verified Delivered</div>
+          <div class="admin-econ-tile-val" style="color:var(--blue)">${totDelivered.toLocaleString()}</div>
+        </div>
+        <div class="admin-econ-tile">
+          <div class="admin-econ-tile-label">Outreach Sent / Replies</div>
+          <div class="admin-econ-tile-val">${totSent.toLocaleString()} <span style="font-size:13px;color:var(--emerald);font-weight:700">/ ${totReplies.toLocaleString()}</span></div>
+        </div>
+        <div class="admin-econ-tile">
+          <div class="admin-econ-tile-label">Meetings Booked / Held</div>
+          <div class="admin-econ-tile-val" style="color:var(--amber)">${totBooked.toLocaleString()} <span style="font-size:13px;color:var(--emerald);font-weight:700">/ ${totHeld.toLocaleString()}</span></div>
+        </div>
+        <div class="admin-econ-tile">
+          <div class="admin-econ-tile-label">Data Cost / Blended Cost per Mtg</div>
+          <div class="admin-econ-tile-val">${_fmtUsd(totCost)} <span style="font-size:12px;color:var(--text-muted);font-weight:600">(${blendedMtg}/mtg)</span></div>
+        </div>
+      `;
+    }
+
+    if (!rows.length) {
+      wrapEl.innerHTML = `<div class="empty-state" style="padding:28px 20px"><div class="empty-state-title">No advisor teams found</div><div class="empty-state-sub">Advisors in advisor_pool will appear here automatically.</div></div>`;
+      return;
+    }
+
+    wrapEl.innerHTML = `
+      <div class="table-wrap">
+        <table class="data-table admin-econ-table">
+          <thead>
+            <tr>
+              <th>Advisor / Team</th>
+              <th>Delivered</th>
+              <th>Sent</th>
+              <th>Replies</th>
+              <th>Booked</th>
+              <th>Held</th>
+              <th>Hours</th>
+              <th>Data Cost ($)</th>
+              <th>Cost / Lead</th>
+              <th>Cost / Mtg</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows.map(r => {
+              const uid        = r.uid;
+              const costUsd    = Number(r.dataCostUsd) || 0;
+              const costPerLead = r.verifiedDelivered > 0 ? _fmtUsd(costUsd / r.verifiedDelivered) : '—';
+              const mtgD       = (r.meetingsHeld || 0) || (r.meetingsBooked || 0);
+              const costPerMtg = mtgD > 0 ? _fmtUsd(costUsd / mtgD) : '—';
+              return `
+              <tr>
+                <td>
+                  <div style="font-weight:700;color:var(--text-primary);font-size:12px">${r.name || r.email || uid}</div>
+                  <div style="font-size:10px;color:var(--text-muted)">${r.firm ? r.firm + ' · ' : ''}${r.email || ''}</div>
+                </td>
+                <td style="font-weight:700;color:var(--blue)">${(r.verifiedDelivered || 0).toLocaleString()}</td>
+                <td>${(r.outreachSent || 0).toLocaleString()}</td>
+                <td style="color:var(--emerald);font-weight:600">${(r.replies || 0).toLocaleString()}</td>
+                <td style="color:var(--amber);font-weight:700">${(r.meetingsBooked || 0).toLocaleString()}</td>
+                <td><input type="number" min="0" step="1" class="admin-econ-input" id="econ-held-${uid}" value="${r.meetingsHeld ?? 0}" /></td>
+                <td><input type="number" min="0" step="0.5" class="admin-econ-input" id="econ-hours-${uid}" value="${r.deliveryHours ?? 0}" /></td>
+                <td><input type="number" min="0" step="0.01" class="admin-econ-input" id="econ-cost-${uid}" value="${r.dataCostUsd ?? 0}" /></td>
+                <td style="font-family:'JetBrains Mono',monospace;font-size:11.5px">${costPerLead}</td>
+                <td style="font-family:'JetBrains Mono',monospace;font-size:11.5px">${costPerMtg}</td>
+                <td><button class="btn btn-primary today-btn-sm" onclick="savePilotEconRow('${uid}', this)">Save</button></td>
+              </tr>`;
+            }).join('')}
+          </tbody>
+        </table>
+      </div>
+    `;
+  } catch (e) {
+    console.warn('[admin.js] renderUnitEconomics failed:', e);
+    wrapEl.innerHTML = `<div style="padding:16px;font-size:12px;color:var(--rose)">Could not load unit economics: ${e.message || 'Unknown error'}</div>`;
+  }
+}
+
+async function savePilotEconRow(uid, btn) {
+  const heldEl  = document.getElementById(`econ-held-${uid}`);
+  const hoursEl = document.getElementById(`econ-hours-${uid}`);
+  const costEl  = document.getElementById(`econ-cost-${uid}`);
+  const meetingsHeld  = Math.max(0, Number(heldEl?.value) || 0);
+  const deliveryHours = Math.max(0, Number(hoursEl?.value) || 0);
+  const dataCostUsd   = Math.max(0, Number(costEl?.value) || 0);
+
+  if (btn) { btn.disabled = true; btn.textContent = 'Saving…'; }
+  try {
+    const fn = firebase.functions().httpsCallable('savePilotEconomics');
+    await fn({ uid, meetingsHeld, deliveryHours, dataCostUsd });
+    if (_adminDashCache && Array.isArray(_adminDashCache.unitEconomics)) {
+      const row = _adminDashCache.unitEconomics.find(r => r.uid === uid);
+      if (row) {
+        row.meetingsHeld  = meetingsHeld;
+        row.deliveryHours = deliveryHours;
+        row.dataCostUsd   = dataCostUsd;
+        row.updatedAt     = new Date().toISOString();
+      }
+    }
+    if (typeof showToast === 'function') showToast('Unit economics saved', '💰');
+    renderUnitEconomics(false);
+  } catch (e) {
+    console.error('[admin.js] savePilotEconRow failed:', e);
+    if (typeof showToast === 'function') showToast(`Save failed: ${e.message || 'Error'}`, '⚠️');
+    if (btn) { btn.disabled = false; btn.textContent = 'Save'; }
   }
 }
 

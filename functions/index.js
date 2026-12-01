@@ -1264,22 +1264,32 @@ exports.stripeWebhook = onRequest({ cors: false, rawBody: true }, async (req, re
   return res.status(200).send('OK');
 });
 
+const OPERATOR_ALLOWLIST = [
+  'kosal@fin-tegration.com',
+  'kprum1@gmail.com',
+  'kerby@kerbyandcristina.com',
+];
+
+function requireOperator(req) {
+  if (!req.auth) {
+    throw new functions.https.HttpsError('unauthenticated', 'Authentication required.');
+  }
+  const callerEmail = (req.auth.token.email || '').toLowerCase();
+  if (!OPERATOR_ALLOWLIST.includes(callerEmail)) {
+    throw new functions.https.HttpsError('permission-denied', 'Operator access required.');
+  }
+  return callerEmail;
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // AGENT 9: getAdminDashboardData — Operator Admin Dashboard Gateway (Admin SDK)
 // Bypasses client-side Firestore App Check / rules issues for operator accounts.
 // ═══════════════════════════════════════════════════════════════════════════
 exports.getAdminDashboardData = onCall({ enforceAppCheck: false }, async (req) => {
-  if (!req.auth) {
-    throw new functions.https.HttpsError('unauthenticated', 'Authentication required.');
-  }
-  const callerEmail = (req.auth.token.email || '').toLowerCase();
-  const isOp = ['kosal@fin-tegration.com', 'kprum1@gmail.com', 'kerby@kerbyandcristina.com'].includes(callerEmail);
-  if (!isOp) {
-    throw new functions.https.HttpsError('permission-denied', 'Operator access required.');
-  }
+  requireOperator(req);
 
   const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
-  const [presSnap, poolSnap, evSnap, assignSnap, mlSnap, allAssignSnap, govSnap] = await Promise.all([
+  const [presSnap, poolSnap, evSnap, assignSnap, mlSnap, allAssignSnap, govSnap, econSnap, outcomesSnap] = await Promise.all([
     db.collection('operator_presence').orderBy('lastSeen', 'desc').get().catch(() => ({ docs: [] })),
     db.collection('advisor_pool').get().catch(() => ({ docs: [] })),
     db.collection('funnel_events').where('ts', '>=', since).limit(3000).get().catch(() => ({ docs: [] })),
@@ -1287,14 +1297,70 @@ exports.getAdminDashboardData = onCall({ enforceAppCheck: false }, async (req) =
     db.collection('master_leads').orderBy('ingestedAt', 'desc').limit(500).get().catch(() => ({ docs: [] })),
     db.collection('lead_assignments').limit(5000).get().catch(() => ({ docs: [] })),
     db.collection('governance_flags').orderBy('flaggedAt', 'desc').limit(200).get().catch(() => ({ docs: [] })),
+    db.collection('pilot_economics').get().catch(() => ({ docs: [] })),
+    db.collection('outreach_outcomes').limit(2000).get().catch(() => ({ docs: [] })),
   ]);
 
   const ownerMap = {};
+  const deliveredByUid = {};
+  const bookedAssignByUid = {};
   allAssignSnap.docs.forEach(d => {
     const la = d.data();
-    if (la.masterLeadId && la.ownerUid && la.ownershipStatus !== 'released') {
+    if (la.ownershipStatus === 'released') return;
+    if (la.masterLeadId && la.ownerUid) {
       ownerMap[la.masterLeadId] = la.ownerUid;
     }
+    if (la.ownerUid) {
+      deliveredByUid[la.ownerUid] = (deliveredByUid[la.ownerUid] || 0) + 1;
+      if (la.status === 'Booked') {
+        bookedAssignByUid[la.ownerUid] = (bookedAssignByUid[la.ownerUid] || 0) + 1;
+      }
+    }
+  });
+
+  const sentEventsByUid = {};
+  const replyEventsByUid = {};
+  const bookedEventsByUid = {};
+  evSnap.docs.forEach(d => {
+    const e = d.data();
+    const uid = e.advisorUid;
+    if (!uid) return;
+    if (e.event === 'outreach_sent') sentEventsByUid[uid] = (sentEventsByUid[uid] || 0) + 1;
+    else if (e.event === 'reply_logged') replyEventsByUid[uid] = (replyEventsByUid[uid] || 0) + 1;
+    else if (e.event === 'meeting_booked') bookedEventsByUid[uid] = (bookedEventsByUid[uid] || 0) + 1;
+  });
+
+  const outcomesByUid = {};
+  outcomesSnap.docs.forEach(d => {
+    const o = d.data();
+    if (o.advisorUid) {
+      outcomesByUid[o.advisorUid] = (outcomesByUid[o.advisorUid] || 0) + 1;
+    }
+  });
+
+  const econByUid = {};
+  econSnap.docs.forEach(d => {
+    econByUid[d.id] = d.data() || {};
+  });
+
+  const unitEconomics = poolSnap.docs.map(d => {
+    const adv = d.data() || {};
+    const uid = d.id;
+    const econ = econByUid[uid] || {};
+    return {
+      uid,
+      name: adv.displayName || adv.name || adv.email || uid,
+      email: adv.email || '',
+      firm: adv.firm || adv.firmName || adv.teamName || '',
+      verifiedDelivered: deliveredByUid[uid] || 0,
+      outreachSent: Math.max(sentEventsByUid[uid] || 0, outcomesByUid[uid] || 0),
+      replies: replyEventsByUid[uid] || 0,
+      meetingsBooked: Math.max(bookedAssignByUid[uid] || 0, bookedEventsByUid[uid] || 0),
+      meetingsHeld: Math.max(0, Number(econ.meetingsHeld) || 0),
+      deliveryHours: Math.max(0, Number(econ.deliveryHours) || 0),
+      dataCostUsd: Math.max(0, Number(econ.dataCostUsd) || 0),
+      updatedAt: econ.updatedAt || null,
+    };
   });
 
   return {
@@ -1304,21 +1370,49 @@ exports.getAdminDashboardData = onCall({ enforceAppCheck: false }, async (req) =
     assigns:         assignSnap.docs.map(d => ({ id: d.id, ...d.data() })),
     masterLeads:     mlSnap.docs.map(d => ({ id: d.id, ownerUid: ownerMap[d.id] || null, ...d.data() })),
     governanceFlags: govSnap.docs.map(d => ({ id: d.id, ...d.data() })),
+    unitEconomics,
   };
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// AGENT 11: savePilotEconomics — Operator Pilot Unit-Economics Override
+// ═══════════════════════════════════════════════════════════════════════════
+exports.savePilotEconomics = onCall({ enforceAppCheck: false }, async (req) => {
+  const callerEmail = requireOperator(req);
+
+  const data = req.data || {};
+  const uid = typeof data.uid === 'string' ? data.uid.trim() : '';
+  if (!uid) {
+    throw new functions.https.HttpsError('invalid-argument', 'A valid advisor uid is required.');
+  }
+
+  const sanitizeNonNeg = (v) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+
+  const deliveryHours = sanitizeNonNeg(data.deliveryHours);
+  const dataCostUsd   = sanitizeNonNeg(data.dataCostUsd);
+  const meetingsHeld  = Math.round(sanitizeNonNeg(data.meetingsHeld));
+  const updatedAt     = new Date().toISOString();
+
+  await db.collection('pilot_economics').doc(uid).set({
+    uid,
+    deliveryHours,
+    dataCostUsd,
+    meetingsHeld,
+    updatedAt,
+    updatedBy: callerEmail,
+  }, { merge: true });
+
+  return { ok: true, uid, deliveryHours, dataCostUsd, meetingsHeld, updatedAt };
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
 // AGENT 10: syncWholesalerPipeline — Cross-Device Wholesaler Pipeline Sync
 // ═══════════════════════════════════════════════════════════════════════════
 exports.syncWholesalerPipeline = onCall({ enforceAppCheck: false }, async (req) => {
-  if (!req.auth) {
-    throw new functions.https.HttpsError('unauthenticated', 'Authentication required.');
-  }
-  const callerEmail = (req.auth.token.email || '').toLowerCase();
-  const isOp = ['kosal@fin-tegration.com', 'kprum1@gmail.com', 'kerby@kerbyandcristina.com'].includes(callerEmail);
-  if (!isOp) {
-    throw new functions.https.HttpsError('permission-denied', 'Operator access required.');
-  }
+  const callerEmail = requireOperator(req);
 
   const ref = db.collection('wholesaler_pipeline').doc('operator_board');
   const { action, items } = req.data || {};

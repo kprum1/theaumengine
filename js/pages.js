@@ -632,7 +632,7 @@ function pageLeadScoreboard() {
   return `
   <div class="page-header">
     <div class="page-header-left">
-      <div class="page-title">Opportunities${isCohortView && cohortNiche ? ` <span style="font-size:14px;font-weight:500;color:var(--text-muted)">— ${cohortNiche.icon} ${cohortNiche.name}</span>` : ''}</div>
+      <div class="page-title">People${isCohortView && cohortNiche ? ` <span style="font-size:14px;font-weight:500;color:var(--text-muted)">— ${cohortNiche.icon} ${cohortNiche.name}</span>` : ''}</div>
       <div class="page-subtitle">
         ${isCohortView
           ? `${totalFiltered.toLocaleString()} leads in cohort · Page ${page} of ${totalPages} · <span style="color:var(--amber);font-weight:600">Cohort View</span> <span style="opacity:0.6;font-size:10px">— <a href="#" onclick="window._cohortView=false;setFilter('niche','all');navigate('lead-scoreboard');return false" style="color:var(--text-muted);text-decoration:underline">Exit to All Ready</a></span>`
