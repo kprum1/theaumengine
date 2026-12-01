@@ -2,10 +2,32 @@
 // THE AUM ENGINE — PAGE RENDERERS
 // =====================================
 
+function _getWhyNowText(p) {
+  const sig = p && p.signals && typeof p.signals === 'object' && !Array.isArray(p.signals) ? p.signals : null;
+  if (sig?.nextEvent && sig.nextEvent !== 'No triggers flagged' && sig.nextEvent !== 'N/A — closed') {
+    return sig.nextEvent;
+  }
+  if (sig?.relationship && sig.relationship !== 'None' && sig.relationship !== 'None — cold') {
+    return sig.relationship;
+  }
+  if (p?.activityLog?.[0]?.note) {
+    return p.activityLog[0].note;
+  }
+  if (sig?.estimatedAssets) {
+    return `Est. ${sig.estimatedAssets} · High-fit ${p.niche || 'prospect'}`;
+  }
+  return `High-fit ${p?.niche || 'prospect'} ready for outreach`;
+}
+
 function pageCommandCenter() {
-  // Top-8 uses only action-ready leads for the advisor queue (shared helper in data.js)
+  // Top-5 uses only action-ready leads for the advisor queue (shared helper in data.js)
   const isReady = typeof isProspectReady === 'function' ? isProspectReady : (p => !!(p.firstName && p.lastName));
-  const top = [...PROSPECTS].filter(isReady).sort((a,b)=>b.priorityScore-a.priorityScore).slice(0,8);
+  const excludedStatuses = ['Dead', 'Snoozed', 'Booked'];
+  const readyActive = [...PROSPECTS].filter(isReady).filter(p => !excludedStatuses.includes(p.status)).sort((a,b)=>(b.priorityScore||0)-(a.priorityScore||0));
+  const top = (readyActive.length >= 5 ? readyActive : [...PROSPECTS].filter(isReady).sort((a,b)=>(b.priorityScore||0)-(a.priorityScore||0))).slice(0,5);
+  const needsAttention = [...PROSPECTS]
+    .filter(p => p.status === 'Engaged' || p.status === 'Meeting Requested')
+    .sort((a,b)=>(b.priorityScore||0)-(a.priorityScore||0));
   const M = computeMetrics();
   const NM = computeNicheMetrics();
   const hasBookingLink = !!(ICP_CONFIG?.bookingLink || localStorage.getItem('aum_booking_link'));
@@ -166,73 +188,41 @@ function pageCommandCenter() {
       <div class="page-subtitle">Your growth cockpit — ${new Date().toLocaleDateString('en-US',{weekday:'long',month:'long',day:'numeric'})}</div>
     </div>
     <div class="page-actions">
-      <button class="btn btn-secondary" onclick="navigate('prospect-mine')">Mine Prospects</button>
       <button class="btn btn-primary" onclick="navigate('outreach-studio')">Create Outreach</button>
     </div>
   </div>
   ${!hasBookingLink ? `
-  <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;background:rgba(245,158,11,0.10);border:1px solid rgba(245,158,11,0.35);border-radius:12px;padding:12px 16px;margin-bottom:14px">
-    <div style="display:flex;align-items:center;gap:10px;font-size:12.5px;color:var(--text-primary)">
-      <span style="font-size:16px">⚠️</span>
-      <div><strong>Setup required:</strong> Add your calendar booking link so outreach drafts include a live scheduling link.</div>
+  <div class="today-notice-wrap">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;background:rgba(245,158,11,0.10);border:1px solid rgba(245,158,11,0.35);border-radius:12px;padding:12px 16px">
+      <div style="display:flex;align-items:center;gap:10px;font-size:12.5px;color:var(--text-primary)">
+        <span style="font-size:16px">⚠️</span>
+        <div><strong>Setup required:</strong> Add your calendar booking link so outreach drafts include a live scheduling link.</div>
+      </div>
+      <button class="btn btn-primary" style="font-size:11.5px;padding:6px 12px" onclick="navigate('settings')">Set Booking Link →</button>
     </div>
-    <button class="btn btn-primary" style="font-size:11.5px;padding:6px 12px" onclick="navigate('settings')">Set Booking Link →</button>
   </div>` : ''}
   ${isDemoPipeline ? `
-  <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;background:rgba(96,165,250,0.08);border:1px solid rgba(96,165,250,0.25);border-radius:10px;padding:8px 14px;margin-bottom:14px;font-size:11.5px;color:var(--text-secondary)">
-    <span>ℹ️ <strong>Sample Pipeline View:</strong> Showing seeded demonstration prospects until live cohort assignments are loaded for this account.</span>
+  <div class="today-notice-wrap">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;background:rgba(96,165,250,0.08);border:1px solid rgba(96,165,250,0.25);border-radius:10px;padding:8px 14px;font-size:11.5px;color:var(--text-secondary)">
+      <span>ℹ️ <strong>Sample Pipeline View:</strong> Showing seeded demonstration prospects until live cohort assignments are loaded for this account.</span>
+    </div>
   </div>` : ''}
-  <div class="kpi-strip">
-    <div class="kpi-card" style="--kpi-color:linear-gradient(90deg,#60a5fa,#818cf8);cursor:pointer;transition:transform .15s,box-shadow .15s"
-      onclick="navigate('lead-scoreboard')" title="All assigned leads in your pipeline"
-      onmouseover="this.style.transform='translateY(-2px)';this.style.boxShadow='0 8px 24px rgba(96,165,250,0.2)'"
-      onmouseout="this.style.transform='';this.style.boxShadow=''">
-      <div class="kpi-label">Total Assigned</div><div class="kpi-value">${M.assigned.toLocaleString()}</div>
-      <div class="kpi-delta up">↑ ${M.newThisWeek || 0} new this week</div><div class="kpi-icon">💎</div>
-    </div>
-    <div class="kpi-card" style="--kpi-color:linear-gradient(90deg,#34d399,#10b981);cursor:pointer;transition:transform .15s,box-shadow .15s"
-      onclick="setFilter('status','all');navigate('lead-scoreboard')" title="Action-ready leads: name + phone + address"
-      onmouseover="this.style.transform='translateY(-2px)';this.style.boxShadow='0 8px 24px rgba(52,211,153,0.2)'"
-      onmouseout="this.style.transform='';this.style.boxShadow=''">
-      <div class="kpi-label">✅ Action Ready</div><div class="kpi-value">${M.readyCount.toLocaleString()}</div>
-      <div class="kpi-delta up">📞 ${M.enrichedCount} NPI verified</div><div class="kpi-icon">🎯</div>
-    </div>
-    <div class="kpi-card" style="--kpi-color:linear-gradient(90deg,#fb7185,#f43f5e);cursor:pointer;transition:transform .15s,box-shadow .15s"
-      onclick="navigate('nurture-booking')" title="View pipeline board"
-      onmouseover="this.style.transform='translateY(-2px)';this.style.boxShadow='0 8px 24px rgba(251,113,133,0.2)'"
-      onmouseout="this.style.transform='';this.style.boxShadow=''">
-      <div class="kpi-label">In Pipeline</div><div class="kpi-value">${M.contacted}</div>
-      <div class="kpi-delta up">↑ Active stage</div><div class="kpi-icon">🔥</div>
-    </div>
-    <div class="kpi-card" style="--kpi-color:linear-gradient(90deg,#fbbf24,#f59e0b);cursor:pointer;transition:transform .15s,box-shadow .15s"
-      onclick="navigate('outreach-studio')" title="Go to Outreach Studio"
-      onmouseover="this.style.transform='translateY(-2px)';this.style.boxShadow='0 8px 24px rgba(251,191,36,0.2)'"
-      onmouseout="this.style.transform='';this.style.boxShadow=''">
-      <div class="kpi-label">Contact Rate</div><div class="kpi-value">${M.contactRate}%</div>
-      <div class="kpi-delta ${M.needsDataCount > 0 ? 'neutral' : 'up'}">⏳ ${M.needsDataCount} need data</div><div class="kpi-icon">✉️</div>
-    </div>
-    <div class="kpi-card" style="--kpi-color:linear-gradient(90deg,#a78bfa,#7c3aed);cursor:pointer;transition:transform .15s,box-shadow .15s"
-      onclick="navigate('nurture-booking')" title="Go to Nurture &amp; Booking"
-      onmouseover="this.style.transform='translateY(-2px)';this.style.boxShadow='0 8px 24px rgba(167,139,250,0.2)'"
-      onmouseout="this.style.transform='';this.style.boxShadow=''">
-      <div class="kpi-label">Reply Rate</div><div class="kpi-value">${M.replyRate}%</div>
-      <div class="kpi-delta neutral">Industry avg: 8%</div><div class="kpi-icon">💬</div>
-    </div>
-  </div>
 
-  <!-- Logged Outreach Activity (from localStorage) -->
-  <div id="my-activity-strip" style="display:flex;gap:10px;margin-bottom:18px;flex-wrap:wrap">
-    <div style="flex:1;min-width:110px;background:var(--bg-card);border:1px solid var(--border-default);border-radius:12px;padding:14px 16px;display:flex;align-items:center;gap:10px">
-      <span style="font-size:20px">&#x2709;&#xFE0F;</span>
-      <div><div style="font-size:22px;font-weight:900;color:var(--blue)" id="my-stat-sent">0</div><div style="font-size:9px;text-transform:uppercase;letter-spacing:.07em;color:var(--text-muted);margin-top:2px">Outreach Sent</div></div>
+  <div class="today-stat-strip">
+    <div class="today-stat-card" onclick="setFilter('status','all');navigate('lead-scoreboard')" title="Action-ready leads to contact">
+      <div class="today-stat-label">Ready to Contact</div>
+      <div class="today-stat-value">${M.readyCount.toLocaleString()}</div>
+      <div class="today-stat-sub"><span id="my-stat-sent">0</span> sent (30d)</div>
     </div>
-    <div style="flex:1;min-width:110px;background:var(--bg-card);border:1px solid var(--border-default);border-radius:12px;padding:14px 16px;display:flex;align-items:center;gap:10px">
-      <span style="font-size:20px">&#x1F4AC;</span>
-      <div><div style="font-size:22px;font-weight:900;color:var(--emerald)" id="my-stat-replied">0</div><div style="font-size:9px;text-transform:uppercase;letter-spacing:.07em;color:var(--text-muted);margin-top:2px">Logged Replies</div></div>
+    <div class="today-stat-card" onclick="navigate('outreach-studio')" title="Replies and active outreach">
+      <div class="today-stat-label">Replies / Active</div>
+      <div class="today-stat-value" style="color:var(--emerald)">${M.engaged}</div>
+      <div class="today-stat-sub"><span id="my-stat-replied">0</span> logged replies</div>
     </div>
-    <div style="flex:1;min-width:110px;background:var(--bg-card);border:1px solid var(--border-default);border-radius:12px;padding:14px 16px;display:flex;align-items:center;gap:10px">
-      <span style="font-size:20px">&#x1F4C5;</span>
-      <div><div style="font-size:22px;font-weight:900;color:var(--amber)" id="my-stat-meetings">0</div><div style="font-size:9px;text-transform:uppercase;letter-spacing:.07em;color:var(--text-muted);margin-top:2px">Logged Meetings</div></div>
+    <div class="today-stat-card" onclick="navigate('meeting-prep')" title="Booked meetings">
+      <div class="today-stat-label">Booked Meetings</div>
+      <div class="today-stat-value" style="color:var(--amber)">${M.booked}</div>
+      <div class="today-stat-sub"><span id="my-stat-meetings">0</span> logged</div>
     </div>
   </div>
   <script>
@@ -253,98 +243,128 @@ function pageCommandCenter() {
   })();
   </script>
 
-  <div class="section">
-    <div class="grid-21" style="gap:16px">
-      <div>
-        <div class="section-header">
-          <div class="section-title"><div class="section-title-dot"></div>Top 8 To Work Now</div>
-          <a href="#" onclick="navigate('lead-scoreboard');return false" style="font-size:11px;color:var(--blue);text-decoration:none">View All &#x2192;</a>
-        </div>
-        <div class="top-queue">
-          ${top.map((p,i)=>`
-          <div class="queue-item" onclick="openContactCard('${p.id}')">
-            <span class="queue-rank">#${i+1}</span>
-            <div class="queue-avatar ${getAvatarClass(p.lastName || p.company || '')}">${getInitials(p.firstName,p.lastName,p.company)}</div>
-            <div class="queue-info">
-              <div class="queue-name">${getDisplayName(p)}</div>
-              <div class="queue-meta">${p.niche} · ${p.city}, ${p.state}</div>
-            </div>
-            ${typeof getOpportunityStagePill === 'function' ? getOpportunityStagePill(p) : getStatusPill(p.status)}
-            <span class="queue-score">${p.priorityScore}</span>
-            <span class="queue-action" onclick="event.stopPropagation();setOutreachProspect('${p.id}');navigate('outreach-studio')">Draft</span>
-          </div>`).join('')}
-        </div>
-      </div>
-      <div>
-        <div class="section-header"><div class="section-title"><div class="section-title-dot"></div>Alerts</div><span class="tag">${ALERTS.length} new</span></div>
-        <div class="alert-queue">
-          ${ALERTS.map(a=>{
-            const dc={hot:'var(--rose)',reply:'var(--emerald)',booking:'var(--blue)',stale:'var(--amber)',new:'var(--violet)'}[a.type]||'var(--violet)';
-            const onclk = a.prospectId ? `openContactCard('${a.prospectId}')` : `navigate('prospect-mine')`;
-            return `<div class="alert-item" onclick="${onclk}" style="cursor:pointer;transition:background .15s" onmouseover="this.style.background='rgba(96,165,250,0.05)'" onmouseout="this.style.background=''">
-              <div class="alert-dot" style="background:${dc};box-shadow:0 0 6px ${dc}"></div>
-              <div class="alert-text"><div class="alert-title">${a.title}</div><div class="alert-sub">${a.sub}</div></div>
-              <div class="alert-time">${a.time}</div>
-            </div>`;
-          }).join('')}
-        </div>
-      </div>
-    </div>
-  </div>
-  <div class="section">
-    <div class="section-header"><div class="section-title"><div class="section-title-dot"></div>Niche Performance</div></div>
-    <div class="grid-3">
-      ${NM.slice(0,3).map(n=>`
-      <div class="card" style="cursor:pointer;transition:all .15s"
-        onclick="openNicheDrawer('${n.id}')"
-        onmouseover="this.style.borderColor='${n.color}';this.style.boxShadow='0 0 0 1px ${n.color}33'"
-        onmouseout="this.style.borderColor='';this.style.boxShadow=''">
-        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px">
-          <span style="font-size:20px">${n.icon}</span>
-          <div style="display:flex;gap:6px;align-items:center">
-            <span class="tag" style="color:${n.color}">${n.total} prospects</span>
-            ${n.booked ? `<span class="tag" style="color:var(--emerald)">${n.booked} booked</span>` : ''}
-          </div>
-        </div>
-        <div style="font-size:13px;font-weight:700;color:var(--text-primary);margin-bottom:4px">${n.name}</div>
-        <div style="font-size:11px;color:var(--text-muted);margin-bottom:10px">${n.desc}</div>
-        <div class="perf-bar-wrap">
-          <div class="perf-bar-item">
-            <div class="perf-bar-label"><span class="perf-bar-label-name">Contact Rate</span><span class="perf-bar-label-val">${n.convPct}%</span></div>
-            <div class="perf-bar-track"><div class="perf-bar-fill" style="width:${Math.min(n.convPct*1.5,100)}%;background:${n.color}"></div></div>
-          </div>
-        </div>
-        <div style="margin-top:8px;font-size:10px;color:var(--text-muted);font-weight:600">View prospects →</div>
-      </div>`).join('')}
-    </div>
-  </div>
+  ${needsAttention.length > 0 ? `
   <div class="section">
     <div class="section-header">
-      <div class="section-title"><div class="section-title-dot" style="background:var(--emerald)"></div>Weekly Growth Rhythm &amp; Coaching</div>
-      <span style="font-size:11px;color:var(--text-muted)">90-Day Pilot Cadence</span>
+      <div class="section-title"><div class="section-title-dot" style="background:var(--rose)"></div>Needs Attention</div>
+      <span class="tag">${needsAttention.length}</span>
     </div>
-    <div class="card" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px">
-      ${[
-        { k: 'mon_queue',  label: 'Monday: Review weekly queue & approve outreach' },
-        { k: 'mid_blocks', label: 'Mid-week: Complete 2 protected outreach blocks' },
-        { k: 'fri_coach',  label: 'Weekly 30-min Coaching: Review replies & bottlenecks' },
-      ].map(item => {
-        let state = {};
-        try { state = JSON.parse(localStorage.getItem('aumWeeklyCommitments') || '{}'); } catch(e) {}
-        const checked = !!state[item.k];
-        return `<label style="display:flex;align-items:flex-start;gap:10px;padding:10px 12px;background:var(--bg-elevated);border:1px solid ${checked ? 'rgba(16,185,129,0.35)' : 'var(--border-subtle)'};border-radius:10px;cursor:pointer;font-size:12px;line-height:1.45;color:var(--text-secondary)">
-          <input type="checkbox" ${checked ? 'checked' : ''} onchange="toggleWeeklyCommitment('${item.k}', this.checked)" style="margin-top:2px;accent-color:var(--emerald);cursor:pointer" />
-          <span style="${checked ? 'text-decoration:line-through;color:var(--text-muted)' : ''}">${item.label}</span>
-        </label>`;
+    <div class="needs-attention-list">
+      ${needsAttention.map(p => {
+        const isMeetingReq = p.status === 'Meeting Requested';
+        const actionBtn = isMeetingReq
+          ? `<button class="btn btn-primary today-btn-sm" onclick="event.stopPropagation();setActiveMeeting('${p.id}');navigate('meeting-prep')">Confirm</button>`
+          : `<button class="btn btn-primary today-btn-sm" onclick="event.stopPropagation();setOutreachProspect('${p.id}');navigate('outreach-studio')">Reply</button>`;
+        return `
+        <div class="needs-attention-card" onclick="openContactCard('${p.id}')">
+          <div class="queue-avatar ${getAvatarClass(p.lastName || p.company || '')}">${getInitials(p.firstName,p.lastName,p.company)}</div>
+          <div class="queue-info">
+            <div class="queue-name">${getDisplayName(p)}</div>
+            <div class="queue-meta">${p.niche || ''} · ${p.city || ''}${p.state ? ', ' + p.state : ''}</div>
+          </div>
+          ${typeof getOpportunityStagePill === 'function' ? getOpportunityStagePill(p) : getStatusPill(p.status)}
+          ${actionBtn}
+        </div>`;
       }).join('')}
     </div>
-  </div>
-  <div class="section" id="al-briefs-section">
+  </div>` : ''}
+
+  <div class="section">
     <div class="section-header">
-      <div class="section-title"><div class="section-title-dot" style="background:var(--color-ed)"></div>🧠 Client Intelligence — Al Briefs</div>
-      <button class="btn btn-ghost" onclick="navigate('ed-disclosure')" style="font-size:11px;padding:5px 12px">+ New Intake</button>
+      <div class="section-title"><div class="section-title-dot"></div>Today's Top 5</div>
+      <a href="#" onclick="navigate('lead-scoreboard');return false" style="font-size:11px;color:var(--blue);text-decoration:none">View All &#x2192;</a>
     </div>
-    ${briefPanelHTML}
+    <div class="top5-list">
+      ${top.length ? top.map((p,i)=>`
+      <div class="top5-card" onclick="openContactCard('${p.id}')">
+        <div class="top5-main">
+          <span class="queue-rank">#${i+1}</span>
+          <div class="queue-avatar ${getAvatarClass(p.lastName || p.company || '')}">${getInitials(p.firstName,p.lastName,p.company)}</div>
+          <div class="top5-info">
+            <div class="top5-name-row">
+              <span class="queue-name">${getDisplayName(p)}</span>
+              ${typeof getOpportunityStagePill === 'function' ? getOpportunityStagePill(p) : getStatusPill(p.status)}
+            </div>
+            <div class="queue-meta">${p.niche || ''} · ${p.city || ''}${p.state ? ', ' + p.state : ''}</div>
+            <div class="top5-why">${_getWhyNowText(p)}</div>
+          </div>
+        </div>
+        <div class="top5-actions">
+          <button class="btn btn-primary today-btn-sm" onclick="event.stopPropagation();setOutreachProspect('${p.id}');navigate('outreach-studio')">Draft</button>
+          <button class="btn btn-secondary today-btn-sm" onclick="event.stopPropagation();openContactCard('${p.id}')">Contact</button>
+        </div>
+      </div>`).join('') : `
+      <div class="empty-state" style="padding:32px 20px">
+        <div style="font-size:13px;font-weight:600;color:var(--text-primary)">No action-ready prospects in queue</div>
+        <div style="font-size:12px;color:var(--text-muted);margin-top:4px">Check People to review all assigned leads.</div>
+      </div>`}
+    </div>
+  </div>
+
+  <div class="section">
+    <details id="today-weekly-tools" ${localStorage.getItem('aumTodayToolsOpen') === '1' ? 'open' : ''} ontoggle="localStorage.setItem('aumTodayToolsOpen', this.open ? '1' : '0')">
+      <summary class="today-tools-summary">
+        <span>This Week's Progress &amp; Tools</span>
+        <span class="today-tools-chevron">▾</span>
+      </summary>
+      <div class="today-tools-body">
+        <div class="today-tools-block">
+          <div class="section-header"><div class="section-title"><div class="section-title-dot"></div>Niche Performance</div></div>
+          <div class="grid-3">
+            ${NM.slice(0,3).map(n=>`
+            <div class="card" style="cursor:pointer;transition:all .15s"
+              onclick="openNicheDrawer('${n.id}')"
+              onmouseover="this.style.borderColor='${n.color}';this.style.boxShadow='0 0 0 1px ${n.color}33'"
+              onmouseout="this.style.borderColor='';this.style.boxShadow=''">
+              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px">
+                <span style="font-size:20px">${n.icon}</span>
+                <div style="display:flex;gap:6px;align-items:center">
+                  <span class="tag" style="color:${n.color}">${n.total} prospects</span>
+                  ${n.booked ? `<span class="tag" style="color:var(--emerald)">${n.booked} booked</span>` : ''}
+                </div>
+              </div>
+              <div style="font-size:13px;font-weight:700;color:var(--text-primary);margin-bottom:4px">${n.name}</div>
+              <div style="font-size:11px;color:var(--text-muted);margin-bottom:10px">${n.desc}</div>
+              <div class="perf-bar-wrap">
+                <div class="perf-bar-item">
+                  <div class="perf-bar-label"><span class="perf-bar-label-name">Contact Rate</span><span class="perf-bar-label-val">${n.convPct}%</span></div>
+                  <div class="perf-bar-track"><div class="perf-bar-fill" style="width:${Math.min(n.convPct*1.5,100)}%;background:${n.color}"></div></div>
+                </div>
+              </div>
+              <div style="margin-top:8px;font-size:10px;color:var(--text-muted);font-weight:600">View prospects →</div>
+            </div>`).join('')}
+          </div>
+        </div>
+        <div class="today-tools-block">
+          <div class="section-header">
+            <div class="section-title"><div class="section-title-dot" style="background:var(--emerald)"></div>Weekly Growth Rhythm &amp; Coaching</div>
+            <span style="font-size:11px;color:var(--text-muted)">90-Day Pilot Cadence</span>
+          </div>
+          <div class="card" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px">
+            ${[
+              { k: 'mon_queue',  label: 'Monday: Review weekly queue & approve outreach' },
+              { k: 'mid_blocks', label: 'Mid-week: Complete 2 protected outreach blocks' },
+              { k: 'fri_coach',  label: 'Weekly 30-min Coaching: Review replies & bottlenecks' },
+            ].map(item => {
+              let state = {};
+              try { state = JSON.parse(localStorage.getItem('aumWeeklyCommitments') || '{}'); } catch(e) {}
+              const checked = !!state[item.k];
+              return `<label style="display:flex;align-items:flex-start;gap:10px;padding:10px 12px;background:var(--bg-elevated);border:1px solid ${checked ? 'rgba(16,185,129,0.35)' : 'var(--border-subtle)'};border-radius:10px;cursor:pointer;font-size:12px;line-height:1.45;color:var(--text-secondary)">
+                <input type="checkbox" ${checked ? 'checked' : ''} onchange="toggleWeeklyCommitment('${item.k}', this.checked)" style="margin-top:2px;accent-color:var(--emerald);cursor:pointer" />
+                <span style="${checked ? 'text-decoration:line-through;color:var(--text-muted)' : ''}">${item.label}</span>
+              </label>`;
+            }).join('')}
+          </div>
+        </div>
+        <div class="today-tools-block" id="al-briefs-section">
+          <div class="section-header">
+            <div class="section-title"><div class="section-title-dot" style="background:var(--color-ed)"></div>🧠 Client Intelligence — Al Briefs</div>
+            <button class="btn btn-ghost" onclick="navigate('ed-disclosure')" style="font-size:11px;padding:5px 12px">+ New Intake</button>
+          </div>
+          ${briefPanelHTML}
+        </div>
+      </div>
+    </details>
   </div>`;
 }
 
