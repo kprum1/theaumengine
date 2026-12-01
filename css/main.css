@@ -65,19 +65,19 @@
    Only surface/text/border/shadow tokens are swapped.
    ===================================== */
 [data-theme="light"] {
-  --bg-base:        #f0f3fa;
+  --bg-base:        #f8fafc;
   --bg-surface:     #ffffff;
   --bg-card:        #ffffff;
-  --bg-card-hover:  #f5f7fd;
-  --bg-elevated:    #eaecf5;
-  --bg-input:       #f5f7fc;
+  --bg-card-hover:  #f8fafc;
+  --bg-elevated:    #f1f5f9;
+  --bg-input:       #f8fafc;
 
-  --border-subtle:  rgba(59, 130, 246, 0.10);
-  --border-default: rgba(59, 130, 246, 0.18);
-  --border-accent:  rgba(59, 130, 246, 0.42);
+  --border-subtle:  #e2e8f0;
+  --border-default: #cbd5e1;
+  --border-accent:  rgba(37, 99, 235, 0.42);
 
   --text-primary:   #0f172a;
-  --text-secondary: #334a6e;
+  --text-secondary: #334155;
   --text-muted:     #64748b;
   --text-accent:    #2563eb;
 
@@ -104,7 +104,25 @@
 
 [data-theme="light"] .prospect-drawer {
   background: #ffffff;
-  border-left-color: rgba(59, 130, 246, 0.12);
+  border-left-color: #e2e8f0;
+}
+
+[data-theme="light"] .today-stat-card,
+[data-theme="light"] .top5-card,
+[data-theme="light"] .needs-attention-card,
+[data-theme="light"] .sb-mobile-card,
+[data-theme="light"] .dossier-card,
+[data-theme="light"] details#today-weekly-tools {
+  background: #ffffff;
+  border-color: #e2e8f0;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+}
+
+[data-theme="light"] .today-stat-card:hover,
+[data-theme="light"] .top5-card:hover,
+[data-theme="light"] .needs-attention-card:hover {
+  background: #f8fafc;
+  border-color: #cbd5e1;
 }
 
 /* ===== Theme Toggle Button ===== */
@@ -4405,4 +4423,90 @@ details#today-weekly-tools[open] .today-tools-chevron {
   align-items: center;
   justify-content: flex-end;
   gap: 6px;
+}
+
+/* ================================================================
+   INSTITUTIONAL UX SPRINT: TRUST PILLS, MODIFIER CHIPS,
+   1-PAGE EXECUTIVE BRIEF, SKELETON SHIMMER
+   ================================================================ */
+.sb-mini-li {
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.12);
+}
+.sb-mini-trigger {
+  color: var(--violet);
+  background: rgba(167, 139, 250, 0.12);
+}
+
+.os-modifier-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+}
+.os-mod-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-card);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  font-family: inherit;
+  transition: all var(--transition);
+}
+.os-mod-chip:hover {
+  border-color: var(--border-accent);
+  color: var(--blue);
+  background: rgba(96, 165, 250, 0.08);
+}
+
+.dossier-exec-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 20px;
+}
+@media (min-width: 900px) {
+  .dossier-exec-grid {
+    grid-template-columns: minmax(0, 1.4fr) minmax(260px, 0.9fr);
+    align-items: start;
+  }
+  .dossier-exec-aside {
+    position: sticky;
+    top: 16px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    border-radius: 12px;
+    padding: 16px;
+  }
+}
+
+.skeleton-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.skeleton-card {
+  height: 74px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: linear-gradient(
+    90deg,
+    var(--bg-card) 25%,
+    var(--bg-elevated) 50%,
+    var(--bg-card) 75%
+  );
+  background-size: 200% 100%;
+  animation: aumShimmer 1.4s ease-in-out infinite;
+}
+@keyframes aumShimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
 }

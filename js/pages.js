@@ -19,6 +19,30 @@ function _getWhyNowText(p) {
   return `High-fit ${p?.niche || 'prospect'} ready for outreach`;
 }
 
+function _isHydratingLeads() {
+  return !!(window._isDemoMode && !window._firestoreLeadsLoaded && typeof firebase !== 'undefined' && firebase?.auth?.()?.currentUser);
+}
+
+function _getTriggerAndContactPills(p) {
+  const c = typeof getProspectContact === 'function'
+    ? getProspectContact(p)
+    : { phone: p?.phone || '', email: p?.email || '', linkedin: p?.linkedInUrl || p?.linkedin || '' };
+  const pills = [];
+  if (c.phone)    pills.push('<span class="sb-mini-badge sb-mini-ok">✓ Direct Phone</span>');
+  if (c.email)    pills.push('<span class="sb-mini-badge sb-mini-ok">✓ Verified Email</span>');
+  if (c.linkedin) pills.push('<span class="sb-mini-badge sb-mini-li">✓ LinkedIn</span>');
+  if (p?.homeValue) {
+    const hv = p.homeValue >= 1000000 ? `$${(p.homeValue/1000000).toFixed(1)}M` : `$${(p.homeValue/1000).toFixed(0)}K`;
+    pills.push(`<span class="sb-mini-badge sb-mini-hv">🏠 ${hv} Home</span>`);
+  } else {
+    const sig = p && p.signals && typeof p.signals === 'object' && !Array.isArray(p.signals) ? p.signals : null;
+    if (sig?.nextEvent && sig.nextEvent !== 'No triggers flagged' && sig.nextEvent !== 'N/A — closed') {
+      pills.push(`<span class="sb-mini-badge sb-mini-trigger">⚡ ${sig.nextEvent}</span>`);
+    }
+  }
+  return pills.join('');
+}
+
 function pageCommandCenter() {
   // Top-5 uses only action-ready leads for the advisor queue (shared helper in data.js)
   const isReady = typeof isProspectReady === 'function' ? isProspectReady : (p => !!(p.firstName && p.lastName));
@@ -287,13 +311,19 @@ function pageCommandCenter() {
             </div>
             <div class="queue-meta">${p.niche || ''} · ${p.city || ''}${p.state ? ', ' + p.state : ''}</div>
             <div class="top5-why">${_getWhyNowText(p)}</div>
+            <div class="sb-why-row">${_getTriggerAndContactPills(p)}</div>
           </div>
         </div>
         <div class="top5-actions">
           <button class="btn btn-primary today-btn-sm" onclick="event.stopPropagation();setOutreachProspect('${p.id}');navigate('outreach-studio')">Draft</button>
           <button class="btn btn-secondary today-btn-sm" onclick="event.stopPropagation();openContactCard('${p.id}')">Contact</button>
         </div>
-      </div>`).join('') : `
+      </div>`).join('') : _isHydratingLeads() ? `
+      <div class="skeleton-stack">
+        <div class="skeleton-card"></div>
+        <div class="skeleton-card"></div>
+        <div class="skeleton-card"></div>
+      </div>` : `
       <div class="empty-state" style="padding:32px 20px">
         <div style="font-size:13px;font-weight:600;color:var(--text-primary)">No action-ready prospects in queue</div>
         <div style="font-size:12px;color:var(--text-muted);margin-top:4px">Check People to review all assigned leads.</div>
@@ -715,7 +745,12 @@ function pageLeadScoreboard() {
     </div>`;
   })()}
   <div class="section">
-    ${list.length===0?`
+    ${_isHydratingLeads() ? `
+    <div class="skeleton-stack">
+      <div class="skeleton-card"></div>
+      <div class="skeleton-card"></div>
+      <div class="skeleton-card"></div>
+    </div>` : list.length===0?`
     <div class="empty-state">
       <div class="empty-state-icon">💎</div>
       <div class="empty-state-title">No prospects match this filter</div>
@@ -824,8 +859,7 @@ function pageLeadScoreboard() {
             <span class="esig-dot-sm ${sigs.contact   ? 'esig-contact'   : 'esig-empty'}"></span>
             <span class="esig-dot-sm ${sigs.court     ? 'esig-court'     : 'esig-empty'}"></span>
           </div>
-          ${p.phone ? `<span style="font-size:9px;font-weight:700;color:var(--emerald);background:rgba(52,211,153,0.12);border-radius:4px;padding:1px 5px">📞 NPI</span>` : ''}
-          ${hvLabel ? `<span style="font-size:10.5px;font-weight:700;color:${p.homeValue>=2000000?'var(--emerald)':'var(--text-secondary)'};margin-left:auto">🏠 ${hvLabel}</span>` : ''}
+          ${_getTriggerAndContactPills(p)}
         </div>
         <div class="sb-mobile-card-scores">
           <div class="sb-mobile-score-item"><span class="sb-mobile-score-lbl">Fit</span><span class="sb-mobile-score-val" style="color:#60a5fa">${p.fitScore || 0}</span></div>
@@ -979,6 +1013,11 @@ function pageOutreachStudio() {
             <button class="editor-tool-btn" onclick="showToast('Compliance checked \u2713','\ud83d\udd12')">\ud83d\udd12 Check</button>
           </div>
           <div class="message-body" id="draft-body" contenteditable="true" style="color:var(--text-muted);font-style:italic">Generating draft…</div>
+          <div class="os-modifier-chips">
+            <button type="button" class="os-mod-chip" onclick="osModifyDraft('shorter')">✂️ Shorter</button>
+            <button type="button" class="os-mod-chip" onclick="osModifyDraft('warmer')">🤝 Warmer</button>
+            <button type="button" class="os-mod-chip" onclick="osModifyDraft('booking')">📅 Insert Booking Link</button>
+          </div>
         </div>
         <div style="display:flex;gap:8px;margin-top:10px">
           <button class="btn btn-primary" style="flex:1" id="send-now-btn" onclick="showSendConfirmModal()">Send Now</button>
@@ -1277,6 +1316,7 @@ function pageMeetingPrep() {
     <div class="page-header-left"><div class="page-title">Meetings</div>
       <div class="page-subtitle">AI-generated pre-meeting dossier — show up sharp</div></div>
     <div class="page-actions">
+      <button class="btn btn-secondary" onclick="window.print()">🖨️ Print Brief</button>
       <button class="btn btn-secondary" onclick="showToast('Dossier exported to PDF','📄')">Export PDF</button>
       <button class="btn btn-primary" onclick="showToast('Dossier sent to your email','✅')">Email to Self</button>
     </div>
@@ -1308,21 +1348,28 @@ function pageMeetingPrep() {
             </div>
           </div>
           <div class="dossier-body">
-            <div class="drawer-section-title">Why This Meeting Matters</div>
-            <div style="font-size:12.5px;color:var(--text-secondary);line-height:1.7;margin-bottom:14px">
-              ${p.firstName || 'This prospect'} is in the ${niche.toLowerCase()} niche with estimated ${estAssets} in assets. ${reason0}. Relationship status: ${relationship}.
-            </div>
-            <div class="drawer-section-title">Key Signals</div>
-            <div style="margin-bottom:14px">${reasonTagsHTML}</div>
-            <div class="drawer-section-title">Likely Planning Gaps</div>
-            <div style="margin-bottom:14px">${planningGaps}</div>
-            <div class="drawer-section-title">Discovery Questions</div>
-            <div style="margin-bottom:14px">${discoveryQs}</div>
-            <div class="drawer-section-title">Pre-Meeting Notes</div>
-            <textarea class="form-textarea" id="meeting-notes-${p.id}" placeholder="Add your notes before the meeting…">${savedNote}</textarea>
-            <div style="display:flex;gap:8px;margin-top:10px">
-              <button class="btn btn-primary" style="flex:1" onclick="saveNotes('${p.id}')">Save Notes</button>
-              <button class="btn btn-secondary" onclick="setOutreachProspect('${p.id}');navigate('outreach-studio')">Post-Meeting Outreach</button>
+            <div class="dossier-exec-grid">
+              <div class="dossier-exec-main">
+                <div class="drawer-section-title">Why This Meeting Matters</div>
+                <div style="font-size:12.5px;color:var(--text-secondary);line-height:1.7;margin-bottom:14px">
+                  ${p.firstName || 'This prospect'} is in the ${niche.toLowerCase()} niche with estimated ${estAssets} in assets. ${reason0}. Relationship status: ${relationship}.
+                </div>
+                <div class="drawer-section-title">Key Signals</div>
+                <div style="margin-bottom:14px">${reasonTagsHTML}</div>
+                <div class="drawer-section-title">Likely Planning Gaps</div>
+                <div style="margin-bottom:14px">${planningGaps}</div>
+                <div class="drawer-section-title">Discovery Questions</div>
+                <div style="margin-bottom:14px">${discoveryQs}</div>
+              </div>
+              <div class="dossier-exec-aside">
+                <div class="drawer-section-title">Pre-Meeting Notes</div>
+                <textarea class="form-textarea" id="meeting-notes-${p.id}" placeholder="Add your notes before the meeting…" style="min-height:160px">${savedNote}</textarea>
+                <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px">
+                  <button class="btn btn-primary" onclick="saveNotes('${p.id}')">Save Notes</button>
+                  ${p.status === 'Meeting Requested' ? `<button class="btn btn-secondary" style="border-color:var(--emerald);color:var(--emerald)" onclick="setProspectStatus('${p.id}','Booked')">✅ Mark Booked</button>` : ''}
+                  <button class="btn btn-secondary" onclick="setOutreachProspect('${p.id}');navigate('outreach-studio')">Post-Meeting Outreach</button>
+                </div>
+              </div>
             </div>
           </div>
         </div>

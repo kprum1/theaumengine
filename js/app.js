@@ -1212,7 +1212,12 @@ function setProspectStatus(id, newStatus) {
     Contacted: '📞', Engaged: '💬', Nurture: '🌱',
     'Meeting Requested': '📅', Booked: '🎉', Dead: '❌', New: '🔄'
   };
-  showToast(`${icons[newStatus] || '↗'} ${p.firstName} moved to ${newStatus}`, '✅');
+  if (newStatus === 'Booked') {
+    const displayName = typeof getDisplayName === 'function' ? getDisplayName(p) : (p.firstName || 'Prospect');
+    showToast(`🎉 Meeting Booked with ${displayName}!`, '🎉');
+  } else {
+    showToast(`${icons[newStatus] || '↗'} ${p.firstName} moved to ${newStatus}`, '✅');
+  }
 }
 
 // Returns the UID-scoped localStorage key for prospect status overrides.

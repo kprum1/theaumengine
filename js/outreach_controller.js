@@ -876,4 +876,51 @@ async function _tapReplyOutcome(outcome) {
   document.getElementById('reply-tapper-zone').innerHTML = '';
 }
 
+window.osModifyDraft = function(action) {
+  const bodyEl = document.getElementById('draft-body');
+  if (!bodyEl) return;
+  const raw = (bodyEl.innerText || bodyEl.textContent || '').trim();
+  if (!raw || raw === 'Generating draft…') {
+    if (typeof showToast === 'function') showToast('Generate or enter a draft first', '⚠️');
+    return;
+  }
+
+  let updated = raw;
+  if (action === 'shorter') {
+    const paras = raw.split(/\n{2,}/).map(p => p.trim()).filter(Boolean);
+    if (paras.length > 3) {
+      updated = [paras[0], paras[1], paras[paras.length - 1]].join('\n\n');
+    } else {
+      updated = paras.map(p => p.split(/(?<=[.!?])\s+/).slice(0, 2).join(' ')).join('\n\n');
+    }
+    if (typeof showToast === 'function') showToast('Draft tightened', '✂️');
+  } else if (action === 'warmer') {
+    if (!/^(hope|hi|hello|warmly)/i.test(updated)) {
+      updated = `Hope your week is off to a great start.\n\n${updated}`;
+    }
+    updated = updated.replace(/\bBest,\s*$/i, 'Warmly,');
+    if (typeof showToast === 'function') showToast('Tone warmed', '🤝');
+  } else if (action === 'booking') {
+    const link = (typeof ICP_CONFIG !== 'undefined' && ICP_CONFIG?.bookingLink) || localStorage.getItem('aum_booking_link') || '';
+    if (!link) {
+      if (typeof showToast === 'function') showToast('Add your booking link in Settings first', '⚠️');
+      return;
+    }
+    if (!updated.includes(link)) {
+      updated = `${updated}\n\nHappy to find 15 minutes here: ${link}`;
+      if (typeof showToast === 'function') showToast('Booking link inserted', '📅');
+    } else {
+      if (typeof showToast === 'function') showToast('Booking link already in draft', '📅');
+    }
+  }
+
+  bodyEl.innerText = updated;
+  bodyEl.style.color = 'var(--text-primary)';
+  bodyEl.style.fontStyle = 'normal';
+  const variant = window._outreachState?.activeVariant || 'A';
+  if (window._outreachState?.draftResult?.variants?.[variant]) {
+    window._outreachState.draftResult.variants[variant].body = updated;
+  }
+};
+
 
