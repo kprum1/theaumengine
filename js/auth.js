@@ -297,10 +297,11 @@ auth.onAuthStateChanged(async (user) => {
     // Start presence tracking (non-blocking)
     if (typeof initPresence === 'function') initPresence(user);
 
-    // Expose operator helper + reveal collapsible Operator Tools tree for operators only
+    // Expose operator helper + keep collapsible Operator Tools dropdown available to all
+    // (Admin & Ops items inside remain hidden unless isOp is true)
     window._isOperatorRole = () => !!isOp;
     const opTreeWrap      = document.getElementById('operator-tree-wrap');
-    if (opTreeWrap)      opTreeWrap.style.display      = isOp ? 'block' : 'none';
+    if (opTreeWrap)      opTreeWrap.style.display      = 'block';
 
     // Show admin nav item if operator
     const adminNavItem    = document.getElementById('nav-admin-dashboard');
