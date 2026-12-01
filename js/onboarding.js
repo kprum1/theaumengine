@@ -183,7 +183,7 @@ function checkAndShowOnboarding() {
   if (localStorage.getItem(ONBOARDING_KEY) === 'true') return;
   // Don't show if operator (they know the system)
   const userEmail = window._currentUser?.email || '';
-  if (['kosal@fin-tegration.com', 'kprum1@gmail.com'].includes(userEmail.toLowerCase())) return;
+  if (['kosal@fin-tegration.com', 'kprum1@gmail.com', 'kerby@kerbyandcristina.com'].includes(userEmail.toLowerCase())) return;
 
   // Small delay so the cockpit renders first
   setTimeout(() => {

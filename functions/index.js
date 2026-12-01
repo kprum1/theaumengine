@@ -962,7 +962,7 @@ exports.getLeadsByIds = onCall({ enforceAppCheck: false }, async (req) => {
 
   const callerUid   = req.auth.uid;
   const callerEmail = req.auth.token.email || '';
-  const isOperator  = ['kosal@fin-tegration.com', 'kprum1@gmail.com'].includes(callerEmail.toLowerCase());
+  const isOperator  = ['kosal@fin-tegration.com', 'kprum1@gmail.com', 'kerby@kerbyandcristina.com'].includes(callerEmail.toLowerCase());
 
   const { ids, advisorMode } = req.data;
 
@@ -979,6 +979,36 @@ exports.getLeadsByIds = onCall({ enforceAppCheck: false }, async (req) => {
       .where('ownershipStatus', 'in', ['active', 'pending'])
       .limit(1000)
       .get();
+
+    // Operator view: if operator has < 10 direct assignments, load up to 1,000 enriched master_leads
+    if (isOperator && assignSnap.size < 10) {
+      const opSnap = await db.collection('master_leads')
+        .where('enrichmentStatus', '==', 'enriched')
+        .limit(1000)
+        .get();
+      const opLeads = [];
+      const opAssignments = [];
+      opSnap.docs.forEach(d => {
+        const data = { id: d.id, ...d.data() };
+        if (!data.firstName && !data.fullName && !data.company && !data.firmName) return;
+        opLeads.push(data);
+        opAssignments.push({
+          assignmentId: d.id,
+          masterLeadId: d.id,
+          ownerUid: uid,
+          ownershipStatus: 'active',
+          status: data.status || 'New',
+          priorityScore: data.priorityScore || data.fitScore || 75,
+        });
+      });
+      return {
+        leads:        opLeads,
+        assignments:  opAssignments,
+        advisorMode:  true,
+        operatorView: true,
+        count:        opLeads.length,
+      };
+    }
 
     if (assignSnap.empty) {
       return { leads: [], assignments: [], advisorMode: true, count: 0 };

@@ -4,7 +4,7 @@
 // Visible ONLY when logged in as operator
 // ==========================================
 
-const OPERATOR_EMAILS = ['kosal@fin-tegration.com', 'kprum1@gmail.com'];
+const OPERATOR_EMAILS = ['kosal@fin-tegration.com', 'kprum1@gmail.com', 'kerby@kerbyandcristina.com'];
 
 // ── Presence Config ────────────────────────────────────────────────────────
 const PRESENCE_HEARTBEAT_MS = 90_000;   // update lastSeen every 90 seconds

@@ -151,7 +151,7 @@ auth.onAuthStateChanged(async (user) => {
     // have a pending payment record in advisor_pool_pending (Stripe flow).
     // This runs before showing the app shell — unauthorized users never see
     // the cockpit, just a clean "not provisioned yet" message.
-    const isOp = ['kosal@fin-tegration.com', 'kprum1@gmail.com'].includes((user.email || '').toLowerCase());
+    const isOp = ['kosal@fin-tegration.com', 'kprum1@gmail.com', 'kerby@kerbyandcristina.com'].includes((user.email || '').toLowerCase());
     if (!isOp) {
       try {
         // ── Check 1: Already in advisor_pool (existing advisors) ─────────

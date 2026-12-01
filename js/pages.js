@@ -409,7 +409,7 @@ function pageProspectMine() {
             // Using pipeline_stats here caused advisors to see "1,188 physicians" on the card
             // but only 3 when they clicked Load (C48 bug fix).
             // Exception: operators get the global breakdown since they can see all leads.
-            const isOp = ['kosal@fin-tegration.com', 'kprum1@gmail.com'].includes((window._currentUser?.email || '').toLowerCase());
+            const isOp = ['kosal@fin-tegration.com', 'kprum1@gmail.com', 'kerby@kerbyandcristina.com'].includes((window._currentUser?.email || '').toLowerCase());
             const breakdown = isOp ? (window._firestoreNicheBreakdown || null) : null;
             const nicheList = typeof NICHES !== 'undefined' ? NICHES : [];
 
@@ -1746,7 +1746,7 @@ window._edIntakeInitialized = false;
 function pageClientIntake() {
   // ── ROLE GATE: Operator-only (same pattern as pageSentinelDashboard) ──
   const _ciEmail = window._currentUser?.email || '';
-  const _ciIsOp  = ['kosal@fin-tegration.com', 'kprum1@gmail.com'].includes(_ciEmail.toLowerCase())
+  const _ciIsOp  = ['kosal@fin-tegration.com', 'kprum1@gmail.com', 'kerby@kerbyandcristina.com'].includes(_ciEmail.toLowerCase())
                 || window._advisorProfile?.role === 'operator'
                 || window._advisorProfile?.isOperator === true;
   if (!_ciIsOp) {
@@ -2166,7 +2166,7 @@ function pagePrivacyPolicy() {
 function pageSentinelDashboard() {
   // Operator check — kosal@fin-tegration.com or admin flag in profile
   const userEmail = window._currentUser?.email || '';
-  const isOp = ['kosal@fin-tegration.com', 'kprum1@gmail.com'].includes(userEmail.toLowerCase())
+  const isOp = ['kosal@fin-tegration.com', 'kprum1@gmail.com', 'kerby@kerbyandcristina.com'].includes(userEmail.toLowerCase())
              || window._advisorProfile?.role === 'operator'
              || window._advisorProfile?.isOperator === true;
   if (!isOp) {

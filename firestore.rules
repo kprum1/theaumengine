@@ -30,10 +30,10 @@ service cloud.firestore {
     }
     match /lead_assignments/{id} {
       // Advisors can read and update ONLY their own assignments.
-      // Operator (kosal@fin-tegration.com, kprum1@gmail.com) can read all.
+      // Operator (kosal@fin-tegration.com, kprum1@gmail.com, kerby@kerbyandcristina.com) can read all.
       allow read:   if request.auth != null
                     && (resource.data.ownerUid == request.auth.uid
-                        || request.auth.token.email in ['kosal@fin-tegration.com', 'kprum1@gmail.com']);
+                        || request.auth.token.email in ['kosal@fin-tegration.com', 'kprum1@gmail.com', 'kerby@kerbyandcristina.com']);
       allow update: if request.auth != null && resource.data.ownerUid == request.auth.uid
                     && request.resource.data.diff(resource.data).affectedKeys()
                          .hasOnly(['advisorStatus', 'advisorFeedback', 'advisorFeedbackNotes',
@@ -56,10 +56,10 @@ service cloud.firestore {
       // Operator can also write resolvedAt/resolvedBy/resolution (P1 — Mark Resolved).
       // All other field writes and creates are service-account-only.
       allow read:   if request.auth != null
-                   && request.auth.token.email in ['kosal@fin-tegration.com', 'kprum1@gmail.com'];
+                   && request.auth.token.email in ['kosal@fin-tegration.com', 'kprum1@gmail.com', 'kerby@kerbyandcristina.com'];
       // update: operator only, restricted to resolution fields
       allow update: if request.auth != null
-                   && request.auth.token.email in ['kosal@fin-tegration.com', 'kprum1@gmail.com']
+                   && request.auth.token.email in ['kosal@fin-tegration.com', 'kprum1@gmail.com', 'kerby@kerbyandcristina.com']
                    && request.resource.data.diff(resource.data).affectedKeys()
                         .hasOnly(['resolvedAt', 'resolvedBy', 'resolution', 'resolvedByUid']);
       allow create, delete: if false;  // service account only
@@ -67,7 +67,7 @@ service cloud.firestore {
     match /routing_policies/{id} {
       // Operator can read (inspect/verify weights); writes are service-account-only
       allow read:  if request.auth != null
-                   && request.auth.token.email in ['kosal@fin-tegration.com', 'kprum1@gmail.com'];
+                   && request.auth.token.email in ['kosal@fin-tegration.com', 'kprum1@gmail.com', 'kerby@kerbyandcristina.com'];
       allow write: if false;
     }
     match /suppression_registry/{id} {
@@ -117,7 +117,7 @@ service cloud.firestore {
     match /operator_presence/{uid} {
       allow write: if request.auth != null && request.auth.uid == uid;
       allow read:  if request.auth != null
-                   && request.auth.token.email in ['kosal@fin-tegration.com', 'kprum1@gmail.com'];
+                   && request.auth.token.email in ['kosal@fin-tegration.com', 'kprum1@gmail.com', 'kerby@kerbyandcristina.com'];
     }
 
     // ================================================================
@@ -135,7 +135,7 @@ service cloud.firestore {
                                    'updatedAt', 'updatedBy', 'capPolicy', 'capWarningPct']);
       allow read:  if request.auth != null
                    && (request.auth.uid == uid
-                       || request.auth.token.email in ['kosal@fin-tegration.com', 'kprum1@gmail.com']);
+                       || request.auth.token.email in ['kosal@fin-tegration.com', 'kprum1@gmail.com', 'kerby@kerbyandcristina.com']);
     }
 
     // ================================================================
@@ -171,7 +171,7 @@ service cloud.firestore {
     // isOperator() — reusable helper (email matches operator account)
     function isOperator() {
       return request.auth != null
-          && request.auth.token.email in ['kosal@fin-tegration.com', 'kprum1@gmail.com'];
+          && request.auth.token.email in ['kosal@fin-tegration.com', 'kprum1@gmail.com', 'kerby@kerbyandcristina.com'];
     }
 
     // ED CONSENT LOG — write-once audit trail

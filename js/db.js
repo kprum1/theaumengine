@@ -375,7 +375,7 @@ async function updateLeadFeedbackInFirestore(assignmentId, vote, notes) {
 // One Firestore read — no aggregation API required (compat SDK compatible).
 // Operator (kosal@fin-tegration.com) gets totalLeads (global across all advisors).
 // Regular advisors get their per-UID count from leadsByAdvisor map.
-const _OPERATOR_EMAILS = ['kosal@fin-tegration.com', 'kprum1@gmail.com'];
+const _OPERATOR_EMAILS = ['kosal@fin-tegration.com', 'kprum1@gmail.com', 'kerby@kerbyandcristina.com'];
 
 async function fetchAdvisorLeadCount(uid) {
   if (!uid) return 0;
