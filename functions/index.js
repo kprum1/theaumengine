@@ -1279,18 +1279,31 @@ exports.getAdminDashboardData = onCall({ enforceAppCheck: false }, async (req) =
   }
 
   const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
-  const [presSnap, poolSnap, evSnap, assignSnap] = await Promise.all([
+  const [presSnap, poolSnap, evSnap, assignSnap, mlSnap, allAssignSnap, govSnap] = await Promise.all([
     db.collection('operator_presence').orderBy('lastSeen', 'desc').get().catch(() => ({ docs: [] })),
     db.collection('advisor_pool').get().catch(() => ({ docs: [] })),
     db.collection('funnel_events').where('ts', '>=', since).limit(3000).get().catch(() => ({ docs: [] })),
     db.collection('lead_assignments').where('assignedAt', '>=', since).limit(2000).get().catch(() => ({ docs: [] })),
+    db.collection('master_leads').orderBy('ingestedAt', 'desc').limit(500).get().catch(() => ({ docs: [] })),
+    db.collection('lead_assignments').limit(5000).get().catch(() => ({ docs: [] })),
+    db.collection('governance_flags').orderBy('flaggedAt', 'desc').limit(200).get().catch(() => ({ docs: [] })),
   ]);
 
+  const ownerMap = {};
+  allAssignSnap.docs.forEach(d => {
+    const la = d.data();
+    if (la.masterLeadId && la.ownerUid && la.ownershipStatus !== 'released') {
+      ownerMap[la.masterLeadId] = la.ownerUid;
+    }
+  });
+
   return {
-    presence: presSnap.docs.map(d => ({ id: d.id, ...d.data() })),
-    advisors: poolSnap.docs.map(d => ({ uid: d.id, ...d.data() })),
-    events:   evSnap.docs.map(d => d.data()),
-    assigns:  assignSnap.docs.map(d => ({ id: d.id, ...d.data() })),
+    presence:        presSnap.docs.map(d => ({ id: d.id, ...d.data() })),
+    advisors:        poolSnap.docs.map(d => ({ uid: d.id, ...d.data() })),
+    events:          evSnap.docs.map(d => d.data()),
+    assigns:         assignSnap.docs.map(d => ({ id: d.id, ...d.data() })),
+    masterLeads:     mlSnap.docs.map(d => ({ id: d.id, ownerUid: ownerMap[d.id] || null, ...d.data() })),
+    governanceFlags: govSnap.docs.map(d => ({ id: d.id, ...d.data() })),
   };
 });
 

@@ -776,35 +776,19 @@ async function renderMasterLeadsPool() {
   const nicheFilter  = document.getElementById('admin-leads-niche-filter')?.value  || '';
   const statusFilter = document.getElementById('admin-leads-status-filter')?.value || '';
 
-  // Only fetch from Firestore if cache is empty
+  // Only fetch if cache is empty
   if (!_masterLeadsCache) {
     el.innerHTML = `<div class="agent-thinking"><div class="agent-dots"><span>●</span><span>●</span><span>●</span></div>Fetching master leads pool…</div>`;
     try {
-      const db   = firebase.firestore();
-      const snap = await db.collection('master_leads').orderBy('ingestedAt','desc').limit(500).get();
-
-      // Also pull lead_assignments to build ownerUid lookup
-      const laSnap = await db.collection('lead_assignments').get();
-      const ownerMap = {}; // masterLeadId → ownerUid
-      laSnap.docs.forEach(d => {
-        const la = d.data();
-        if (la.masterLeadId && la.ownerUid && la.ownershipStatus !== 'released') {
-          ownerMap[la.masterLeadId] = la.ownerUid;
-        }
+      const data    = await _fetchAdminDashboardData();
+      const nameMap = {};
+      (data.presence || []).forEach(p => {
+        const pid = p.id || p.uid;
+        if (pid) nameMap[pid] = p.displayName || p.email?.split('@')[0] || pid.slice(0,8);
       });
-
-      // Advisor name map from operator_presence
-      const presSnap = await db.collection('operator_presence').get();
-      const nameMap  = {};
-      presSnap.docs.forEach(d => {
-        const p = d.data();
-        nameMap[d.id] = p.displayName || p.email?.split('@')[0] || d.id.slice(0,8);
-      });
-
-      _masterLeadsCache = snap.docs.map(d => ({
-        id: d.id,
-        ownerName: ownerMap[d.id] ? (nameMap[ownerMap[d.id]] || ownerMap[d.id].slice(0,8)) : null,
-        ...d.data(),
+      _masterLeadsCache = (data.masterLeads || []).map(l => ({
+        ...l,
+        ownerName: l.ownerUid ? (nameMap[l.ownerUid] || l.ownerUid.slice(0,8)) : null,
       }));
     } catch(e) {
       el.innerHTML = `<div class="empty-state" style="padding:24px"><div class="empty-state-icon">⚠️</div><div class="empty-state-title">Could not load leads pool</div><div class="empty-state-sub">${e.message}</div></div>`;
@@ -906,32 +890,17 @@ async function renderGovernanceFlags(forceRefresh = false) {
   if (!_govFlagsCache) {
     el.innerHTML = `<div class="agent-thinking"><div class="agent-dots"><span>●</span><span>●</span><span>●</span></div>Reading governance flags…</div>`;
     try {
-      const db   = firebase.firestore();
-      // Firestore rules: operator-only read on governance_flags
-      const snap = await db.collection('governance_flags')
-        .orderBy('flaggedAt', 'desc')
-        .limit(200)
-        .get();
-
-      // Advisor name lookup — pull BOTH operator_presence AND advisor_pool
-      // operator_presence has email/displayName (set on login)
-      // advisor_pool has firmName (set at provisioning) — more reliable for SLA table
-      const [presSnap, poolSnap] = await Promise.all([
-        db.collection('operator_presence').get(),
-        db.collection('advisor_pool').get(),
-      ]);
-      const nameMap  = {};
-      presSnap.docs.forEach(d => {
-        const p = d.data();
-        nameMap[d.id] = p.displayName || p.email?.split('@')[0] || d.id.slice(0,8);
+      const data    = await _fetchAdminDashboardData();
+      const nameMap = {};
+      (data.presence || []).forEach(p => {
+        const pid = p.id || p.uid;
+        if (pid) nameMap[pid] = p.displayName || p.email?.split('@')[0] || pid.slice(0,8);
       });
-      // advisor_pool firmName wins over presence displayName
-      poolSnap.docs.forEach(d => {
-        const p = d.data();
-        if (p.firmName) nameMap[d.id] = p.firmName;
+      (data.advisors || []).forEach(a => {
+        const aid = a.uid || a.id;
+        if (aid && a.firmName) nameMap[aid] = a.firmName;
       });
-
-      _govFlagsCache = snap.docs.map(d => ({ id: d.id, ...d.data(), _nameMap: nameMap }));
+      _govFlagsCache = (data.governanceFlags || []).map(f => ({ ...f, _nameMap: nameMap }));
     } catch(e) {
       el.innerHTML = `<div class="empty-state" style="padding:24px"><div class="empty-state-icon">⚠️</div><div class="empty-state-title">Could not load flags</div><div class="empty-state-sub">${e.message}</div></div>`;
       return;
