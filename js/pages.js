@@ -311,22 +311,36 @@ function pageCommandCenter() {
       ${needsAttention.length > 5 ? `<a href="#" onclick="setFilter('status','Engaged');navigate('lead-scoreboard');return false" style="font-size:11px;color:var(--blue);text-decoration:none">View all ${needsAttention.length} &#x2192;</a>` : ''}
     </div>
     <div class="needs-attention-list">
-      ${needsAttention.slice(0, 5).map(p => {
-        const isMeetingReq = p.status === 'Meeting Requested';
-        const actionBtn = isMeetingReq
-          ? `<button class="btn btn-primary today-btn-sm" onclick="event.stopPropagation();setActiveMeeting('${p.id}');navigate('meeting-prep')">Confirm</button>`
-          : `<button class="btn btn-primary today-btn-sm" onclick="event.stopPropagation();setOutreachProspect('${p.id}');navigate('outreach-studio')">Reply</button>`;
-        return `
-        <div class="needs-attention-card" onclick="openContactCard('${p.id}')">
-          <div class="queue-avatar ${getAvatarClass(p.lastName || p.company || '')}">${getInitials(p.firstName,p.lastName,p.company)}</div>
-          <div class="queue-info">
-            <div class="queue-name">${getDisplayName(p)}</div>
-            <div class="queue-meta">${p.niche || ''} · ${p.city || ''}${p.state ? ', ' + p.state : ''}</div>
+      ${(() => {
+        const renderNeedRow = (p) => {
+          const isMeetingReq = p.status === 'Meeting Requested';
+          const actionBtn = isMeetingReq
+            ? `<button class="btn btn-primary today-btn-sm" onclick="event.stopPropagation();setActiveMeeting('${p.id}');navigate('meeting-prep')">Confirm</button>`
+            : `<button class="btn btn-primary today-btn-sm" onclick="event.stopPropagation();setOutreachProspect('${p.id}');navigate('outreach-studio')">Reply</button>`;
+          return `
+          <div class="needs-attention-card" onclick="openContactCard('${p.id}')">
+            <div class="queue-avatar ${getAvatarClass(p.lastName || p.company || '')}">${getInitials(p.firstName,p.lastName,p.company)}</div>
+            <div class="queue-info">
+              <div class="queue-name">${getDisplayName(p)}</div>
+              <div class="queue-meta">${p.niche || ''} · ${p.city || ''}${p.state ? ', ' + p.state : ''}</div>
+            </div>
+            ${typeof getOpportunityStagePill === 'function' ? getOpportunityStagePill(p) : getStatusPill(p.status)}
+            ${actionBtn}
+          </div>`;
+        };
+        const topNeeds = needsAttention.slice(0, 5).map(renderNeedRow).join('');
+        const restNeeds = needsAttention.slice(5);
+        if (!restNeeds.length) return topNeeds;
+        return `${topNeeds}
+        <details class="needs-more-details">
+          <summary style="cursor:pointer;list-style:none;display:flex;align-items:center;justify-content:center;gap:6px;padding:9px 12px;margin-top:4px;border-radius:10px;border:1px dashed var(--border-default);background:var(--bg-elevated);font-size:11.5px;font-weight:700;color:var(--blue);user-select:none">
+            Show ${restNeeds.length} more needing attention ▾
+          </summary>
+          <div class="needs-attention-list" style="margin-top:8px">
+            ${restNeeds.map(renderNeedRow).join('')}
           </div>
-          ${typeof getOpportunityStagePill === 'function' ? getOpportunityStagePill(p) : getStatusPill(p.status)}
-          ${actionBtn}
-        </div>`;
-      }).join('')}
+        </details>`;
+      })()}
     </div>
   </div>` : ''}
 
