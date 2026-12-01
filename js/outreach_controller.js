@@ -369,6 +369,106 @@ const OutreachController = {
   },
 };
 
+function _applyStageToVariant(variant, ctx, strategy, channel, tone) {
+  const stage = ctx.stage || 'first_touch';
+  if (stage === 'first_touch' || !variant || !variant.body) return variant;
+
+  const first   = ctx.prospect?.firstName || 'there';
+  const sig     = ctx.advisor?.signature  || 'Your Name';
+  const niche   = (ctx.prospect?.niche || 'clients like you').toLowerCase();
+  const angle   = (strategy?.angleMeta?.label || strategy?.angle || 'planning').toLowerCase();
+  const ctaFull = strategy?.ctaMeta?.full || 'open to a brief 15-minute intro call';
+  const subj    = variant.subject || `${angle} planning`;
+
+  // Extract core value sentence from the middle of the 1st-touch body when available
+  const paras = variant.body.split(/\n\n+/).map(s => s.trim()).filter(Boolean);
+  const corePara = paras.length >= 3 ? paras[2] : (paras[1] || '');
+
+  if (channel === 'email') {
+    if (stage === 'follow_up_1') {
+      return {
+        ...variant,
+        subject: subj.startsWith('Re:') ? subj : `Re: ${subj}`,
+        body: [
+          `${first},`,
+          `Wanted to bring my earlier note back to the top of your inbox — I know your schedule moves fast.`,
+          corePara,
+          `Would you be ${ctaFull} this week, or would you prefer I send a quick 1-page overview first?`,
+          sig
+        ].filter(Boolean).join('\n\n')
+      };
+    }
+    if (stage === 'follow_up_2') {
+      return {
+        ...variant,
+        subject: `Quick ${angle} note for ${first}`,
+        body: [
+          `${first},`,
+          `Sharing one quick perspective we're seeing with ${niche} right now — even if we never work together, it's worth having on your radar.`,
+          corePara,
+          `Happy to send over a short planning checklist you can review in 3 minutes — no call needed. Just reply "send" if useful.`,
+          sig
+        ].filter(Boolean).join('\n\n')
+      };
+    }
+    if (stage === 'follow_up_3') {
+      return {
+        ...variant,
+        subject: `Different angle, ${first}`,
+        body: [
+          `${first},`,
+          `Most ${niche} we speak with already have pieces of a plan — the gap is almost always coordinating ${angle}, taxes, and liquidity timing under one roof.`,
+          `If getting a second set of eyes on that before next quarter would be helpful, I'm happy to share 15 minutes.`,
+          sig
+        ].join('\n\n')
+      };
+    }
+    if (stage === 'final') {
+      return {
+        ...variant,
+        subject: `Closing the loop, ${first}`,
+        body: [
+          `${first},`,
+          `I haven't heard back, so I'll assume ${angle} isn't a priority right now and won't keep crowding your inbox.`,
+          `If timing shifts in the coming months, my door is always open — just reply here anytime.`,
+          sig
+        ].join('\n\n')
+      };
+    }
+  }
+
+  // Call / LinkedIn / Voicemail stage adaptations
+  const stagePrefix = {
+    follow_up_1: `Follow-up #1: `,
+    follow_up_2: `Value-add check-in: `,
+    follow_up_3: `Quick second-angle note: `,
+    final:       `Closing the loop: `,
+  }[stage] || '';
+
+  if (stage === 'final') {
+    return {
+      ...variant,
+      body: channel === 'linkedin'
+        ? `Hi ${first} — I'll close the loop here so I don't crowd your inbox. If ${angle} becomes a priority down the road, feel free to reach out anytime. — ${sig}`
+        : `Hi ${first}, ${sig} here — just closing the loop on my earlier note. No need to call back if timing isn't right, but feel free to reach out anytime if things shift.`
+    };
+  }
+
+  if (channel === 'linkedin') {
+    const line = {
+      follow_up_1: `Hi ${first} — circling back on my earlier note about ${angle}. Would a quick 1-page overview be helpful?`,
+      follow_up_2: `Hi ${first} — sharing a quick ${niche} ${angle} checklist we put together. Happy to send the link if useful.`,
+      follow_up_3: `Hi ${first} — quick thought: most ${niche} tell us coordinating ${angle} and taxes is the biggest blind spot. Open to a 15-min chat?`,
+    }[stage];
+    return line ? { ...variant, body: `${line}\n\n${sig}` } : variant;
+  }
+
+  return {
+    ...variant,
+    body: `${stagePrefix}${variant.body}`
+  };
+}
+
 // ── Bridge: enriched context → customization agent ───────────
 function _generateWithContext(prospect, ctx, strategy, channel, stage) {
   // Override the PERSONA_TYPES + angle resolution based on strategy agent output
@@ -383,10 +483,19 @@ function _generateWithContext(prospect, ctx, strategy, channel, stage) {
                   || channelTemplates['_default']
                   || _TEMPLATES.email['general_niche_intro'];
 
-  const variants = ['A','B','C'].map(t => ({
-    ...templateFn(draftCtx, { angle: strategy.angle, ctaMeta: { full: strategy.ctaFull, short: strategy.ctaLabel } }, t),
-    length: channel === 'email' ? 'medium' : 'short',
-  }));
+  const stratArg = {
+    angle: strategy.angle,
+    angleMeta: { label: strategy.angleLabel, why: strategy.reason },
+    ctaMeta: { full: strategy.ctaFull, short: strategy.ctaLabel }
+  };
+
+  const variants = ['A','B','C'].map(t => {
+    const base = {
+      ...templateFn(draftCtx, stratArg, t),
+      length: channel === 'email' ? 'medium' : 'short',
+    };
+    return _applyStageToVariant(base, draftCtx, stratArg, channel, t);
+  });
 
   const riskFlags = validateDraftOutput({ variants }, ctx.advisor.bannedPhrases || []);
 
@@ -588,6 +697,9 @@ function osShiftTone(mode) {
 // ── PUBLIC: Stage toggle ─────────────────────────────────────
 function osSetStage(stage) {
   window._outreachState.stage = stage;
+  document.querySelectorAll('[onclick^="osSetStage("]').forEach(btn => {
+    btn.classList.toggle('active', btn.getAttribute('onclick') === `osSetStage('${stage}')`);
+  });
   osRunAgentStack();
 }
 
