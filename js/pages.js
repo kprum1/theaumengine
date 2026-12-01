@@ -556,6 +556,18 @@ function pageLeadScoreboard() {
     // 'all' — no additional filter
   }
 
+  // Compute each prospect's true Priority Rank within the current filtered list
+  // so sorting by Name, Niche, Fit, Timing, etc. moves the rank badge with the prospect.
+  const priorityRankMap = {};
+  [...list]
+    .sort((a, b) =>
+      ((b.priorityScore || 0) - (a.priorityScore || 0)) ||
+      ((b.fitScore      || 0) - (a.fitScore      || 0)) ||
+      ((b.timingScore   || 0) - (a.timingScore   || 0)) ||
+      (a.firstName || '').localeCompare(b.firstName || '')
+    )
+    .forEach((p, idx) => { priorityRankMap[p.id] = idx + 1; });
+
   // Apply column sort
   const { col, dir } = window._sbSort;
   const sign = dir === 'desc' ? -1 : 1;
@@ -699,7 +711,7 @@ function pageLeadScoreboard() {
                   ? `<th onclick="sbSortBy('${col}')" style="cursor:pointer;user-select:none;white-space:nowrap;${S.col===col?'color:var(--blue)':''}" title="Sort by ${label}" ${extra}>${label}${arrow(col)}</th>`
                   : `<th ${extra}>${label}</th>`;
               return [
-                th('Rank',     ''),
+                th('Rank',     '', 'onclick="sbSortBy(\'priority\')" style="cursor:pointer;user-select:none;white-space:nowrap" title="Sort by Priority Rank"'),
                 th('Prospect', 'name'),
                 th('Niche',    'niche'),
                 th('Signals',  'signals'),
@@ -721,7 +733,7 @@ function pageLeadScoreboard() {
             const sigs = getEnrichmentSignals(e);
             return `
           <tr onclick="openDrawer('${p.id}')">
-            <td><span style="font-family:'JetBrains Mono',monospace;font-weight:800;color:var(--text-muted)">#${pageStart+i+1}</span></td>
+            <td><span style="font-family:'JetBrains Mono',monospace;font-weight:800;color:var(--text-muted)">#${priorityRankMap[p.id] || (pageStart+i+1)}</span></td>
             <td><div style="display:flex;align-items:center;gap:8px">
               <div class="queue-avatar ${getAvatarClass(p.lastName || p.company || '')}" style="width:28px;height:28px;font-size:10px;border-radius:6px">${getInitials(p.firstName,p.lastName,p.company)}</div>
               <div><div style="font-weight:600;color:var(--text-primary);font-size:12.5px">${getDisplayName(p)}</div>
@@ -775,7 +787,7 @@ function pageLeadScoreboard() {
       <div class="sb-mobile-card" onclick="openDrawer('${p.id}')">
         <div class="sb-mobile-card-top">
           <div class="sb-mobile-card-id">
-            <span style="font-family:'JetBrains Mono',monospace;font-size:11px;font-weight:800;color:var(--text-muted);flex-shrink:0">#${pageStart+i+1}</span>
+            <span style="font-family:'JetBrains Mono',monospace;font-size:11px;font-weight:800;color:var(--text-muted);flex-shrink:0">#${priorityRankMap[p.id] || (pageStart+i+1)}</span>
             <div class="queue-avatar ${getAvatarClass(p.lastName || p.company || '')}" style="width:30px;height:30px;font-size:10.5px;border-radius:7px;flex-shrink:0">${getInitials(p.firstName,p.lastName,p.company)}</div>
             <div style="min-width:0">
               <div class="sb-mobile-card-name">${getDisplayName(p)}</div>
