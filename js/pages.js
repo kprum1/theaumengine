@@ -736,66 +736,61 @@ function pageLeadScoreboard() {
                   ? `<th onclick="sbSortBy('${col}')" style="cursor:pointer;user-select:none;white-space:nowrap;${S.col===col?'color:var(--blue)':''}" title="Sort by ${label}" ${extra}>${label}${arrow(col)}</th>`
                   : `<th ${extra}>${label}</th>`;
               return [
-                th('Rank',     '', 'onclick="sbSortBy(\'priority\')" style="cursor:pointer;user-select:none;white-space:nowrap" title="Sort by Priority Rank"'),
-                th('Prospect', 'name'),
-                th('Niche',    'niche'),
-                th('Signals',  'signals'),
-                th('Fit',      'fit'),
-                th('Timing',   'timing'),
-                th('Priority', 'priority'),
-                th('Status',   'status'),
-                th('Home Value','homeValue', 'style="min-width:80px"'),
-                th('Rep / Activity', '', 'style="min-width:100px"'),
-                th('Rate',     '', 'style="min-width:60px"'),
-                th('Action',   '', 'style="min-width:54px"'),
+                th('Rank',               '',         'onclick="sbSortBy(\'priority\')" style="cursor:pointer;user-select:none;white-space:nowrap;width:54px" title="Sort by Priority Rank"'),
+                th('Person &amp; Why Now', 'name'),
+                th('Niche',              'niche'),
+                th('Score',              'priority', 'style="text-align:center;width:74px"'),
+                th('Status',             'status',   'style="width:130px"'),
+                th('Actions',            '',         'style="text-align:right;width:190px"'),
               ].join('');
             })()}
           </tr>
         </thead>
         <tbody id="scoreboard-body">
           ${pageList.map((p,i)=>{
-            const e    = getEnrichment(p.id);
-            const sigs = getEnrichmentSignals(e);
+            const scoreVal  = Math.max(0, Math.min(100, Math.round(p.priorityScore || 0)));
+            const ringColor = scoreVal >= 80 ? 'var(--emerald)' : scoreVal >= 60 ? 'var(--blue)' : 'var(--amber)';
+            const hvText    = p.homeValue
+              ? '$' + (p.homeValue >= 1000000 ? (p.homeValue/1000000).toFixed(1)+'M' : (p.homeValue/1000).toFixed(0)+'K')
+              : '';
+            const whyText   = typeof _getWhyNowText === 'function' ? _getWhyNowText(p) : (p.lastActivity || '');
             return `
           <tr onclick="openDrawer('${p.id}')">
             <td><span style="font-family:'JetBrains Mono',monospace;font-weight:800;color:var(--text-muted)">#${priorityRankMap[p.id] || (pageStart+i+1)}</span></td>
-            <td><div style="display:flex;align-items:center;gap:8px">
-              <div class="queue-avatar ${getAvatarClass(p.lastName || p.company || '')}" style="width:28px;height:28px;font-size:10px;border-radius:6px">${getInitials(p.firstName,p.lastName,p.company)}</div>
-              <div><div style="font-weight:600;color:var(--text-primary);font-size:12.5px">${getDisplayName(p)}</div>
-              <div style="font-size:10.5px;color:var(--text-muted)">${p.title}</div></div>
-            </div></td>
+            <td style="min-width:260px;max-width:420px">
+              <div style="display:flex;align-items:flex-start;gap:10px">
+                <div class="queue-avatar ${getAvatarClass(p.lastName || p.company || '')}" style="width:32px;height:32px;font-size:11px;border-radius:8px;margin-top:2px">${getInitials(p.firstName,p.lastName,p.company)}</div>
+                <div style="min-width:0;flex:1">
+                  <div style="font-weight:700;color:var(--text-primary);font-size:13px">${getDisplayName(p)}</div>
+                  <div style="font-size:11px;color:var(--text-muted);margin-top:1px">${p.title || ''}${p.company ? ' · ' + p.company : ''}</div>
+                  <div class="sb-why-row">
+                    <span class="sb-why-text" title="${whyText}">${whyText}</span>
+                    ${p.phone ? `<span class="sb-mini-badge sb-mini-ok">✓ Phone</span>` : ''}
+                    ${p.email ? `<span class="sb-mini-badge sb-mini-ok">✓ Email</span>` : ''}
+                    ${hvText  ? `<span class="sb-mini-badge sb-mini-hv">🏠 ${hvText}</span>` : ''}
+                  </div>
+                </div>
+              </div>
+            </td>
             <td><span class="tag">${p.niche}</span></td>
-            <td onclick="event.stopPropagation();openDrawer('${p.id}')">
-              <div class="esig-grid" title="${sigs.count}/4 signals enriched">
-                <span class="esig-dot-sm ${sigs.wealth    ? 'esig-wealth'    : 'esig-empty'}" title="💰 Wealth Score"></span>
-                <span class="esig-dot-sm ${sigs.liquidity ? 'esig-liquidity' : 'esig-empty'}" title="⚡ Liquidity Event"></span>
-                <span class="esig-dot-sm ${sigs.contact   ? 'esig-contact'   : 'esig-empty'}" title="📧 Personal Contact"></span>
-                <span class="esig-dot-sm ${sigs.court     ? 'esig-court'     : 'esig-empty'}" title="⚖️ Court Signal"></span>
+            <td style="text-align:center">
+              <div class="priority-ring" style="--ring-pct:${scoreVal}%;--ring-color:${ringColor}" title="Fit ${p.fitScore || 0} · Timing ${p.timingScore || 0}">
+                <span>${scoreVal}</span>
               </div>
-              ${p.phone ? `<span style="font-size:9px;font-weight:700;color:var(--emerald);background:rgba(52,211,153,0.12);border-radius:4px;padding:1px 5px;margin-top:3px;display:inline-block;letter-spacing:0.02em" title="NPI/PDL verified phone: ${p.phone}">📞 NPI</span>` : ''}
             </td>
-            <td>${getScoreBar(p.fitScore,'#60a5fa')}</td>
-            <td>${getScoreBar(p.timingScore,'#a78bfa')}</td>
-            <td>${getScoreBar(p.priorityScore,'#34d399')}</td>
             <td>${getStatusPill(p.status)}</td>
-            <td style="min-width:90px">
-              ${p.homeValue
-                ? `<span style="font-size:11px;font-weight:700;color:${p.homeValue>=2000000?'var(--emerald)':'var(--text-secondary)'}">$${p.homeValue>=1000000?(p.homeValue/1000000).toFixed(1)+'M':(p.homeValue/1000).toFixed(0)+'K'}</span>`
-                : `<span style="font-size:10px;color:var(--text-muted)">—</span>`}
-            </td>
-            <td style="font-size:10.5px;color:var(--text-muted);min-width:120px">
-              <div style="font-weight:600;color:var(--text-secondary)">${p.assignedRep}</div>
-              <div style="font-size:10px;margin-top:1px">${p.lastActivity}</div>
-            </td>
-            <td onclick="event.stopPropagation()" style="min-width:72px">
-              <div class="fb-inline">
-                <button class="fb-btn-sm ${(FEEDBACK_STORE[p.id]==='up')?'fb-active-up':''}" id="fb-up-${p.id}"
-                  onclick="saveFeedback('${p.id}','up')" title="Quality lead">👍</button>
-                <button class="fb-btn-sm ${(FEEDBACK_STORE[p.id]==='down')?'fb-active-down':''}" id="fb-down-${p.id}"
-                  onclick="saveFeedback('${p.id}','down')" title="Poor fit">👎</button>
+            <td onclick="event.stopPropagation()" style="text-align:right">
+              <div class="sb-row-actions">
+                <button class="btn btn-primary today-btn-sm" onclick="setOutreachProspect('${p.id}');navigate('outreach-studio')">Draft</button>
+                <button class="btn btn-ghost today-btn-sm" onclick="openDrawer('${p.id}')">View</button>
+                <div class="fb-inline">
+                  <button class="fb-btn-sm ${(FEEDBACK_STORE[p.id]==='up')?'fb-active-up':''}" id="fb-up-${p.id}"
+                    onclick="saveFeedback('${p.id}','up')" title="Quality lead">👍</button>
+                  <button class="fb-btn-sm ${(FEEDBACK_STORE[p.id]==='down')?'fb-active-down':''}" id="fb-down-${p.id}"
+                    onclick="saveFeedback('${p.id}','down')" title="Poor fit">👎</button>
+                </div>
               </div>
             </td>
-            <td><button class="btn btn-ghost" style="font-size:11px;padding:4px 9px" onclick="event.stopPropagation();openDrawer('${p.id}')">View</button></td>
           </tr>`;
           }).join('')}
         </tbody>

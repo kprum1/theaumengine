@@ -4340,3 +4340,69 @@ details#today-weekly-tools[open] .today-tools-chevron {
     grid-template-columns: 1fr;
   }
 }
+
+/* ================================================================
+   6-COLUMN PEOPLE TABLE & PRIORITY RING
+   ================================================================ */
+.priority-ring {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: conic-gradient(var(--ring-color, var(--blue)) var(--ring-pct, 0%), rgba(148, 163, 184, 0.16) 0);
+  position: relative;
+}
+.priority-ring::before {
+  content: '';
+  position: absolute;
+  inset: 4px;
+  border-radius: 50%;
+  background: var(--bg-card);
+}
+.priority-ring span {
+  position: relative;
+  z-index: 1;
+  font-size: 11px;
+  font-weight: 800;
+  color: var(--text-primary);
+  font-family: 'JetBrains Mono', monospace;
+}
+.sb-why-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin-top: 5px;
+}
+.sb-why-text {
+  font-size: 11px;
+  color: var(--text-secondary);
+  max-width: 240px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sb-mini-badge {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.sb-mini-ok {
+  color: var(--emerald);
+  background: rgba(52, 211, 153, 0.12);
+}
+.sb-mini-hv {
+  color: var(--amber);
+  background: rgba(251, 191, 36, 0.12);
+}
+.sb-row-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
