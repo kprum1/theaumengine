@@ -267,32 +267,6 @@ function pageCommandCenter() {
   })();
   </script>
 
-  ${needsAttention.length > 0 ? `
-  <div class="section">
-    <div class="section-header">
-      <div class="section-title"><div class="section-title-dot" style="background:var(--rose)"></div>Needs Attention</div>
-      <span class="tag">${needsAttention.length}</span>
-    </div>
-    <div class="needs-attention-list">
-      ${needsAttention.map(p => {
-        const isMeetingReq = p.status === 'Meeting Requested';
-        const actionBtn = isMeetingReq
-          ? `<button class="btn btn-primary today-btn-sm" onclick="event.stopPropagation();setActiveMeeting('${p.id}');navigate('meeting-prep')">Confirm</button>`
-          : `<button class="btn btn-primary today-btn-sm" onclick="event.stopPropagation();setOutreachProspect('${p.id}');navigate('outreach-studio')">Reply</button>`;
-        return `
-        <div class="needs-attention-card" onclick="openContactCard('${p.id}')">
-          <div class="queue-avatar ${getAvatarClass(p.lastName || p.company || '')}">${getInitials(p.firstName,p.lastName,p.company)}</div>
-          <div class="queue-info">
-            <div class="queue-name">${getDisplayName(p)}</div>
-            <div class="queue-meta">${p.niche || ''} · ${p.city || ''}${p.state ? ', ' + p.state : ''}</div>
-          </div>
-          ${typeof getOpportunityStagePill === 'function' ? getOpportunityStagePill(p) : getStatusPill(p.status)}
-          ${actionBtn}
-        </div>`;
-      }).join('')}
-    </div>
-  </div>` : ''}
-
   <div class="section">
     <div class="section-header">
       <div class="section-title"><div class="section-title-dot"></div>Today's Top 5</div>
@@ -310,7 +284,6 @@ function pageCommandCenter() {
               ${typeof getOpportunityStagePill === 'function' ? getOpportunityStagePill(p) : getStatusPill(p.status)}
             </div>
             <div class="queue-meta">${p.niche || ''} · ${p.city || ''}${p.state ? ', ' + p.state : ''}</div>
-            <div class="top5-why">${_getWhyNowText(p)}</div>
             <div class="sb-why-row">${_getTriggerAndContactPills(p)}</div>
           </div>
         </div>
@@ -330,6 +303,32 @@ function pageCommandCenter() {
       </div>`}
     </div>
   </div>
+
+  ${needsAttention.length > 0 ? `
+  <div class="section">
+    <div class="section-header">
+      <div class="section-title"><div class="section-title-dot" style="background:var(--rose)"></div>Needs Attention <span class="tag" style="margin-left:6px">${needsAttention.length}</span></div>
+      ${needsAttention.length > 5 ? `<a href="#" onclick="setFilter('status','Engaged');navigate('lead-scoreboard');return false" style="font-size:11px;color:var(--blue);text-decoration:none">View all ${needsAttention.length} &#x2192;</a>` : ''}
+    </div>
+    <div class="needs-attention-list">
+      ${needsAttention.slice(0, 5).map(p => {
+        const isMeetingReq = p.status === 'Meeting Requested';
+        const actionBtn = isMeetingReq
+          ? `<button class="btn btn-primary today-btn-sm" onclick="event.stopPropagation();setActiveMeeting('${p.id}');navigate('meeting-prep')">Confirm</button>`
+          : `<button class="btn btn-primary today-btn-sm" onclick="event.stopPropagation();setOutreachProspect('${p.id}');navigate('outreach-studio')">Reply</button>`;
+        return `
+        <div class="needs-attention-card" onclick="openContactCard('${p.id}')">
+          <div class="queue-avatar ${getAvatarClass(p.lastName || p.company || '')}">${getInitials(p.firstName,p.lastName,p.company)}</div>
+          <div class="queue-info">
+            <div class="queue-name">${getDisplayName(p)}</div>
+            <div class="queue-meta">${p.niche || ''} · ${p.city || ''}${p.state ? ', ' + p.state : ''}</div>
+          </div>
+          ${typeof getOpportunityStagePill === 'function' ? getOpportunityStagePill(p) : getStatusPill(p.status)}
+          ${actionBtn}
+        </div>`;
+      }).join('')}
+    </div>
+  </div>` : ''}
 
   <div class="section">
     <details id="today-weekly-tools" ${localStorage.getItem('aumTodayToolsOpen') === '1' ? 'open' : ''} ontoggle="localStorage.setItem('aumTodayToolsOpen', this.open ? '1' : '0')">
