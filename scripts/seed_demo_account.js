@@ -140,7 +140,10 @@ async function main() {
     if (i <= 10) {
       status = 'Booked';
       const day = 4 + (i % 12);
-      nextEvent = `Intro strategy call confirmed: Dec ${day}, 2026 at ${9 + (i % 6)}:00 AM`;
+      const hr24 = 9 + (i % 6);
+      const hr12 = hr24 > 12 ? hr24 - 12 : hr24;
+      const ampm = hr24 >= 12 ? 'PM' : 'AM';
+      nextEvent = `Intro strategy call confirmed: Dec ${day}, 2026 at ${hr12}:00 ${ampm}`;
       relationship = 'Warm — meeting booked';
     } else if (i <= 20) {
       status = 'Meeting Requested';
