@@ -1131,11 +1131,11 @@ function pageManagerConsole() {
   const M = computeMetrics();
   const NM = computeNicheMetrics();
   const sourceData = [
-    {source:'Prospect Mine Agent', count:PROSPECTS.filter(p=>p.source==='Prospect Mine').length, conv:'22%', trend:'↑'},
-    {source:'Referrals',           count:PROSPECTS.filter(p=>p.source.startsWith('Referral')).length, conv:'38%', trend:'↑'},
-    {source:'Events / Forums',     count:PROSPECTS.filter(p=>p.source.startsWith('Event')).length, conv:'29%', trend:'→'},
-    {source:'CSV Import',          count:PROSPECTS.filter(p=>p.source==='CSV Import').length, conv:'14%', trend:'→'},
-    {source:'LinkedIn',            count:PROSPECTS.filter(p=>p.source==='LinkedIn').length, conv:'17%', trend:'↑'},
+    {source:'Prospect Mine Agent', count:PROSPECTS.filter(p=>(p.source||'')==='Prospect Mine').length, conv:'22%', trend:'↑'},
+    {source:'Referrals',           count:PROSPECTS.filter(p=>(p.source||'').startsWith('Referral')).length, conv:'38%', trend:'↑'},
+    {source:'Events / Forums',     count:PROSPECTS.filter(p=>(p.source||'').startsWith('Event')).length, conv:'29%', trend:'→'},
+    {source:'CSV Import',          count:PROSPECTS.filter(p=>(p.source||'')==='CSV Import').length, conv:'14%', trend:'→'},
+    {source:'LinkedIn',            count:PROSPECTS.filter(p=>(p.source||'')==='LinkedIn').length, conv:'17%', trend:'↑'},
   ];
 
   return `
@@ -1150,18 +1150,6 @@ function pageManagerConsole() {
       </div>
     </div>
   </div>
-  ${!hasBookingLink ? `
-  <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;background:rgba(245,158,11,0.10);border:1px solid rgba(245,158,11,0.35);border-radius:12px;padding:12px 16px;margin-bottom:14px">
-    <div style="display:flex;align-items:center;gap:10px;font-size:12.5px;color:var(--text-primary)">
-      <span style="font-size:16px">⚠️</span>
-      <div><strong>Setup required:</strong> Add your calendar booking link so outreach drafts include a live scheduling link.</div>
-    </div>
-    <button class="btn btn-primary" style="font-size:11.5px;padding:6px 12px" onclick="navigate('settings')">Set Booking Link →</button>
-  </div>` : ''}
-  ${isDemoPipeline ? `
-  <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;background:rgba(96,165,250,0.08);border:1px solid rgba(96,165,250,0.25);border-radius:10px;padding:8px 14px;margin-bottom:14px;font-size:11.5px;color:var(--text-secondary)">
-    <span>ℹ️ <strong>Sample Pipeline View:</strong> Showing seeded demonstration prospects until live cohort assignments are loaded for this account.</span>
-  </div>` : ''}
   <div class="kpi-strip">
     <div class="gem-metric"><div class="gem-metric-label">Total Prospects</div><div class="gem-metric-value">${M.total}</div><div class="gem-metric-sub">↑ ${M.newThisWeek || 0} new this week</div></div>
     <div class="gem-metric"><div class="gem-metric-label">Meetings Booked</div><div class="gem-metric-value">${M.booked}</div><div class="gem-metric-sub">↑ +2 vs last month</div></div>
