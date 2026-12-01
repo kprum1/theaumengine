@@ -568,6 +568,15 @@ function pageLeadScoreboard() {
     )
     .forEach((p, idx) => { priorityRankMap[p.id] = idx + 1; });
 
+  // Apply Rank filter (after priorityRankMap is computed so rank badges stay accurate)
+  switch (activeFilters.rank) {
+    case 'top10':  list = list.filter(p => priorityRankMap[p.id] <= 10); break;
+    case 'top25':  list = list.filter(p => priorityRankMap[p.id] <= 25); break;
+    case 'top50':  list = list.filter(p => priorityRankMap[p.id] <= 50); break;
+    case 'score90':list = list.filter(p => (p.priorityScore || 0) >= 90); break;
+    case 'score80':list = list.filter(p => (p.priorityScore || 0) >= 80); break;
+  }
+
   // Apply column sort
   const { col, dir } = window._sbSort;
   const sign = dir === 'desc' ? -1 : 1;
@@ -639,6 +648,15 @@ function pageLeadScoreboard() {
       <svg viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.4"/><path d="M10.5 10.5L13 13" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
       <input class="search-input" placeholder="Search prospects…" id="search-prospects" oninput="filterProspects(this.value)">
     </div>
+    <select aria-label="Filter by Rank" onchange="setFilter('rank',this.value);navigate('lead-scoreboard')"
+      style="background:var(--bg-elevated);border:1px solid ${activeFilters.rank && activeFilters.rank !== 'all' ? 'var(--blue)' : 'var(--border-default)'};color:${activeFilters.rank && activeFilters.rank !== 'all' ? 'var(--blue)' : 'var(--text-secondary)'};border-radius:20px;padding:6px 12px;font-size:11.5px;font-weight:600;font-family:inherit;cursor:pointer;outline:none">
+      <option value="all" ${(!activeFilters.rank || activeFilters.rank==='all')?'selected':''}>🏆 Rank: All</option>
+      <option value="top10" ${activeFilters.rank==='top10'?'selected':''}>🏆 Top 10</option>
+      <option value="top25" ${activeFilters.rank==='top25'?'selected':''}>🏆 Top 25</option>
+      <option value="top50" ${activeFilters.rank==='top50'?'selected':''}>🏆 Top 50</option>
+      <option value="score90" ${activeFilters.rank==='score90'?'selected':''}>⭐ Priority 90+</option>
+      <option value="score80" ${activeFilters.rank==='score80'?'selected':''}>⭐ Priority 80+</option>
+    </select>
     <div class="filter-chip ${activeFilters.status==='all'?'active':''}" onclick="setFilter('status','all');navigate('lead-scoreboard')" title="${isCohortView ? 'All leads in this cohort' : 'Action-ready leads: name + phone + address verified'}">
       ${isCohortView ? '📋' : '✅'} ${isCohortView ? 'All' : 'Ready'} (${isCohortView ? (chipPool.length) : readyCount})
     </div>
@@ -695,7 +713,7 @@ function pageLeadScoreboard() {
       <div class="empty-state-icon">💎</div>
       <div class="empty-state-title">No prospects match this filter</div>
       <div class="empty-state-sub">Try clearing your filters or switching to Needs Data to view prospects still in research.</div>
-      <button class="btn btn-primary" style="margin-top:14px" onclick="activeFilters.niche='all';activeFilters.enrichment='all';setFilter('status','all');navigate('lead-scoreboard')">Clear Filter</button>
+      <button class="btn btn-primary" style="margin-top:14px" onclick="activeFilters.niche='all';activeFilters.enrichment='all';activeFilters.rank='all';setFilter('status','all');navigate('lead-scoreboard')">Clear Filter</button>
     </div>`:`
     <div class="table-wrap sb-desktop-table">
       <table class="data-table">

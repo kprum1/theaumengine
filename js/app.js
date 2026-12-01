@@ -43,7 +43,7 @@ function _syncAllThemeButtons(theme) {
 let currentPage          = 'command-center';
 let drawerProspect       = null;
 let activeNiche          = null;
-let activeFilters        = { status:'all', niche:'all', enrichment:'all' };
+let activeFilters        = { status:'all', niche:'all', enrichment:'all', rank:'all' };
 let activeOutreachType   = 'email';
 let activeOutreachProspectId = PROSPECTS[0].id;   // ← Phase 1.2: real prospect switching
 let activeMeetingProspect   = null;
@@ -1085,6 +1085,7 @@ window.loadCohort = function(nicheId) {
   activeFilters.niche      = nicheId;
   activeFilters.status     = 'all';
   activeFilters.enrichment = 'all';   // reset enrichment segment on fresh cohort load
+  activeFilters.rank       = 'all';
   window._cohortView       = true;    // bypass isReady gate — show entire niche cohort
   window._scoreboardPage   = 1;
   navigate('lead-scoreboard');
