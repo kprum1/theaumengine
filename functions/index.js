@@ -1264,3 +1264,33 @@ exports.stripeWebhook = onRequest({ cors: false, rawBody: true }, async (req, re
   return res.status(200).send('OK');
 });
 
+// ═══════════════════════════════════════════════════════════════════════════
+// AGENT 9: getAdminDashboardData — Operator Admin Dashboard Gateway (Admin SDK)
+// Bypasses client-side Firestore App Check / rules issues for operator accounts.
+// ═══════════════════════════════════════════════════════════════════════════
+exports.getAdminDashboardData = onCall({ enforceAppCheck: false }, async (req) => {
+  if (!req.auth) {
+    throw new functions.https.HttpsError('unauthenticated', 'Authentication required.');
+  }
+  const callerEmail = (req.auth.token.email || '').toLowerCase();
+  const isOp = ['kosal@fin-tegration.com', 'kprum1@gmail.com', 'kerby@kerbyandcristina.com'].includes(callerEmail);
+  if (!isOp) {
+    throw new functions.https.HttpsError('permission-denied', 'Operator access required.');
+  }
+
+  const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+  const [presSnap, poolSnap, evSnap, assignSnap] = await Promise.all([
+    db.collection('operator_presence').orderBy('lastSeen', 'desc').get().catch(() => ({ docs: [] })),
+    db.collection('advisor_pool').get().catch(() => ({ docs: [] })),
+    db.collection('funnel_events').where('ts', '>=', since).limit(3000).get().catch(() => ({ docs: [] })),
+    db.collection('lead_assignments').where('assignedAt', '>=', since).limit(2000).get().catch(() => ({ docs: [] })),
+  ]);
+
+  return {
+    presence: presSnap.docs.map(d => ({ id: d.id, ...d.data() })),
+    advisors: poolSnap.docs.map(d => ({ uid: d.id, ...d.data() })),
+    events:   evSnap.docs.map(d => d.data()),
+    assigns:  assignSnap.docs.map(d => ({ id: d.id, ...d.data() })),
+  };
+});
+

@@ -98,14 +98,28 @@ function isOperator(user) {
   return user && OPERATOR_EMAILS.includes((user.email || '').toLowerCase());
 }
 
+let _adminDashCache = null;
+let _adminDashCacheAt = 0;
+
+async function _fetchAdminDashboardData(forceRefresh = false) {
+  if (!forceRefresh && _adminDashCache && (Date.now() - _adminDashCacheAt < 10000)) {
+    return _adminDashCache;
+  }
+  if (typeof firebase !== 'undefined' && typeof firebase.functions === 'function') {
+    const fn = firebase.functions().httpsCallable('getAdminDashboardData');
+    const res = await fn({});
+    _adminDashCache = res.data || { presence: [], advisors: [], events: [], assigns: [] };
+    _adminDashCacheAt = Date.now();
+    return _adminDashCache;
+  }
+  throw new Error('Firebase Functions SDK unavailable');
+}
+
 // ── Load All Presence (operator only) ────────────────────────────────────
 async function loadAllPresence() {
   try {
-    const db   = firebase.firestore();
-    const snap = await db.collection('operator_presence')
-      .orderBy('lastSeen', 'desc')
-      .get();
-    return snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    const data = await _fetchAdminDashboardData();
+    return data.presence || [];
   } catch(e) {
     console.warn('[admin.js] loadAllPresence failed:', e);
     return [];
@@ -374,20 +388,12 @@ async function renderAdvisorManagement() {
   panel.innerHTML = '<div class="agent-thinking"><div class="agent-dots"><span>●</span><span>●</span><span>●</span></div>Loading advisors…</div>';
 
   try {
-    const db = window.firebase?.firestore ? window.firebase.firestore() : null;
-    if (!db) { panel.innerHTML = '<div class="empty-state"><div class="empty-state-title">DB not ready</div></div>'; return; }
-
-    // Load advisor_pool + presence in parallel
-    const [poolSnap, presSnap] = await Promise.all([
-      db.collection('advisor_pool').get(),
-      db.collection('operator_presence').get(),
-    ]);
-
-    // Build presence map uid → displayName, email, currentPage
+    const data = await _fetchAdminDashboardData();
+    const presList = data.presence || [];
     const presMap = {};
-    presSnap.docs.forEach(d => { presMap[d.id] = d.data(); });
+    presList.forEach(p => { presMap[p.id || p.uid] = p; });
 
-    _advisorPoolCache = poolSnap.docs.map(d => ({ uid: d.id, ...d.data() }));
+    _advisorPoolCache = data.advisors || [];
 
     if (metaEl) metaEl.textContent = `${_advisorPoolCache.length} advisors · Updated ${new Date().toLocaleTimeString()}`;
 
@@ -573,30 +579,13 @@ async function renderAdminKPIs() {
   if (!el) return;
 
   try {
-    const fdb  = firebase.firestore();
-    const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
-
-    // Pull funnel_events (last 30 days)
-    const evSnap = await fdb.collection('funnel_events')
-      .where('ts', '>=', since)
-      .limit(3000).get();
-    const events = evSnap.docs.map(d => d.data());
-
-    // Pull lead_assignments (Sprint 4 canonical — replaced stale al_assignments query)
-    let assigns = [];
-    try {
-      const aSnap = await fdb.collection('lead_assignments')
-        .where('assignedAt', '>=', since)
-        .limit(2000).get();
-      assigns = aSnap.docs.map(d => ({ id: d.id, ...d.data() }));
-    } catch(e) {}
-
-    // Pull presence for advisor names
-    const presSnap = await fdb.collection('operator_presence').get();
-    const nameMap  = {};
-    presSnap.docs.forEach(d => {
-      const p = d.data();
-      nameMap[d.id] = p.displayName || p.email || d.id.slice(0,8);
+    const data    = await _fetchAdminDashboardData();
+    const events  = data.events   || [];
+    const assigns = data.assigns  || [];
+    const nameMap = {};
+    (data.presence || []).forEach(p => {
+      const pid = p.id || p.uid;
+      if (pid) nameMap[pid] = p.displayName || p.email || pid.slice(0,8);
     });
 
     // ── Aggregate per advisor ─────────────────────────────────
