@@ -4076,6 +4076,96 @@ body.app-mode {
 [data-tooltip]:hover::after {
   opacity: 1;
 }
+[data-tooltip][data-tooltip-pos="bottom"]::after {
+  bottom: auto;
+  top: calc(100% + 6px);
+}
+
+/* ── Alfred Mascot Popover (opens downward, never clipped at top) ── */
+.alfred-wrap {
+  position: relative;
+  display: inline-block;
+}
+.alfred-link {
+  color: var(--blue);
+  font-weight: 600;
+  font-size: 11.5px;
+  cursor: pointer;
+  border-bottom: 1px dashed rgba(96, 165, 250, 0.45);
+  padding-bottom: 1px;
+}
+.alfred-popover {
+  position: absolute;
+  top: calc(100% + 10px);
+  left: -40px;
+  width: 310px;
+  max-width: calc(100vw - 40px);
+  background: var(--bg-card);
+  border: 1px solid var(--border-accent);
+  border-radius: 14px;
+  padding: 14px 16px;
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.24);
+  z-index: 9500;
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(-4px);
+  transition: opacity 0.16s ease, transform 0.16s ease, visibility 0.16s ease;
+  text-align: left;
+  white-space: normal;
+}
+.alfred-wrap:hover .alfred-popover,
+.alfred-wrap:focus-within .alfred-popover,
+.alfred-wrap.open .alfred-popover {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(0);
+}
+.alfred-popover-top {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  margin-bottom: 10px;
+}
+.alfred-mascot {
+  flex-shrink: 0;
+  animation: alfredBob 2.4s ease-in-out infinite;
+  filter: drop-shadow(0 4px 10px rgba(59, 130, 246, 0.28));
+}
+@keyframes alfredBob {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-3px); }
+}
+.alfred-title {
+  font-size: 13.5px;
+  font-weight: 800;
+  color: var(--text-primary);
+}
+.alfred-role {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--blue);
+  margin-top: 1px;
+}
+.alfred-copy {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+  margin-bottom: 10px;
+}
+.alfred-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.alfred-badges span {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
 
 /* ================================================================
    TODAY PAGE SIMPLIFICATION (3-stat strip, Needs Attention, Top 5,

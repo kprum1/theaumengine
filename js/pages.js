@@ -402,7 +402,57 @@ function pageProspectMine() {
   <div class="page-header">
     <div class="page-header-left">
       <div class="page-title">Prospect Mine 💎</div>
-      <div class="page-subtitle">AI-powered niche prospecting — find your next best client &nbsp;·&nbsp; <span data-tooltip="Alfred is the AUM Engine's AI prospecting agent — he researches, scores, and assembles curated households in your niche from public records and enrichment sources. He never contacts prospects directly; that's always you." style="color:var(--blue);font-weight:600;cursor:help;font-size:11px">Who is Alfred? ⓘ</span></div>
+      <div class="page-subtitle">AI-powered niche prospecting — find your next best client &nbsp;·&nbsp;
+        <span class="alfred-wrap" tabindex="0" onclick="this.classList.toggle('open')">
+          <span class="alfred-link">Who is Alfred? ⓘ</span>
+          <div class="alfred-popover" role="tooltip" onclick="event.stopPropagation()">
+            <div class="alfred-popover-top">
+              <div class="alfred-mascot" aria-hidden="true">
+                <svg viewBox="0 0 64 64" width="54" height="54" fill="none">
+                  <defs>
+                    <linearGradient id="alfredBody" x1="10" y1="12" x2="54" y2="56" gradientUnits="userSpaceOnUse">
+                      <stop offset="0%" stop-color="#60a5fa"/>
+                      <stop offset="100%" stop-color="#3b82f6"/>
+                    </linearGradient>
+                  </defs>
+                  <!-- Antenna + floating diamond -->
+                  <line x1="32" y1="14" x2="32" y2="8" stroke="#60a5fa" stroke-width="2.2" stroke-linecap="round"/>
+                  <polygon points="32,2 36,6 32,10 28,6" fill="#38bdf8" stroke="#bae6fd" stroke-width="1"/>
+                  <!-- Robot head / cloud-cube -->
+                  <rect x="12" y="14" width="40" height="30" rx="12" fill="url(#alfredBody)"/>
+                  <!-- Screen face -->
+                  <rect x="17" y="19" width="30" height="19" rx="7" fill="#0f172a"/>
+                  <!-- Eyes + monocle -->
+                  <rect x="22" y="25" width="6" height="3.2" rx="1.6" fill="#38bdf8"/>
+                  <circle cx="39" cy="26.5" r="5" stroke="#fbbf24" stroke-width="1.6" fill="rgba(251,191,36,0.12)"/>
+                  <rect x="36" y="25" width="6" height="3.2" rx="1.6" fill="#38bdf8"/>
+                  <line x1="44" y1="28" x2="46" y2="35" stroke="#fbbf24" stroke-width="1.1"/>
+                  <!-- Cheeky smirk -->
+                  <path d="M27 33.5c2.2 1.8 6.8 1.8 9 0" stroke="#38bdf8" stroke-width="1.8" stroke-linecap="round"/>
+                  <!-- Tuxedo collar & bow tie -->
+                  <path d="M20 46h24l2 12H18l2-12z" fill="#1e293b"/>
+                  <polygon points="32,48 25,45 25,51" fill="#f43f5e"/>
+                  <polygon points="32,48 39,45 39,51" fill="#f43f5e"/>
+                  <circle cx="32" cy="48" r="2" fill="#fb7185"/>
+                </svg>
+              </div>
+              <div>
+                <div class="alfred-title">Meet Alfred 💎</div>
+                <div class="alfred-role">Your 24/7 Digital Bloodhound</div>
+              </div>
+            </div>
+            <div class="alfred-copy">
+              I dig through public records, FAA registries, and wealth triggers at 3&nbsp;AM so you don&rsquo;t have to.
+              <br><br>
+              <strong>I do the mining &amp; scoring — I never contact prospects directly.</strong> That&rsquo;s always you (with better coffee).
+            </div>
+            <div class="alfred-badges">
+              <span>☕ 0% Coffee Needed</span>
+              <span>🛡️ Never Auto-Sends</span>
+            </div>
+          </div>
+        </span>
+      </div>
     </div>
     <div class="page-actions">
       <button class="btn btn-secondary" onclick="triggerCSVImport()">⬆ Import CSV</button>
