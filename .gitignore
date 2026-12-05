@@ -16,6 +16,7 @@ scripts/config/pdl.json
 scripts/config/apollo.json
 scripts/config/rocketreach.json
 scripts/config/cognism.json
+scripts/config/proxycurl.json
 
 # Function environment variables — API keys, NEVER commit
 functions/.env
