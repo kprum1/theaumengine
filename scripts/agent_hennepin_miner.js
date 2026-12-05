@@ -280,9 +280,13 @@ function buildLead(record) {
     assets:        fmtVal(homeValue),
 
     // Classification — wealth confirmed, profession TBD pending PDL
-    // nicheId 'henrys' routes to Jeremy Jackson who covers all MN geographies
-    nicheId:  'henrys',
-    niche:    'High Net Worth Homeowner',
+    // nicheId 'henrys' preserves Wave 1 FA routing while tagging RE dual-vertical metadata
+    nicheId:   'henrys',
+    niche:     'High Net Worth Homeowner',
+    vertical:  'real_estate',
+    verticals: ['real_estate', 'financial_advisor'],
+    reNicheId: 're-high-equity',
+    dealSide:  'Listing',
 
     // Pipeline state
     status:      'New',

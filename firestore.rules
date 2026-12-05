@@ -36,7 +36,9 @@ service cloud.firestore {
                         || request.auth.token.email in ['kosal@fin-tegration.com', 'kprum1@gmail.com', 'kerby@kerbyandcristina.com']);
       allow update: if request.auth != null && resource.data.ownerUid == request.auth.uid
                     && request.resource.data.diff(resource.data).affectedKeys()
-                         .hasOnly(['advisorStatus', 'advisorFeedback', 'advisorFeedbackNotes',
+                         .hasOnly(['advisorStatus', 'status', 'outcome', 'outcomeAt',
+                                   'replyType', 'replyOutcome', 'repliedAt',
+                                   'advisorFeedback', 'advisorFeedbackNotes',
                                    'feedbackAt', 'updatedAt']);
       // Advisors can create docs for their own intake acceptances (advisorUid must match UID)
       allow create: if request.auth != null
@@ -77,6 +79,9 @@ service cloud.firestore {
     match /manual_review_queue/{id} {
       allow read: if false;
       allow write: if false;
+    }
+    match /crm_secrets/{uid} {
+      allow read, write: if false; // Admin SDK only (Cloud Functions)
     }
 
     // ================================================================

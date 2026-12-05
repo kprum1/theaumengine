@@ -249,8 +249,12 @@ function buildLead(record) {
     priorityScore: fitScore,
     assets:        fmtVal(homeValue),
 
-    nicheId:  'henrys',
-    niche:    'High Net Worth Homeowner',
+    nicheId:   'henrys',
+    niche:     'High Net Worth Homeowner',
+    vertical:  'real_estate',
+    verticals: ['real_estate', 'financial_advisor'],
+    reNicheId: 're-high-equity',
+    dealSide:  'Listing',
 
     status:      'New',
     source:      'CarverCounty_GIS_$1M+_Homestead',

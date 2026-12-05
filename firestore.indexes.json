@@ -17,6 +17,22 @@
       ]
     },
     {
+      "collectionGroup": "master_leads",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "vertical", "order": "ASCENDING" },
+        { "fieldPath": "phone",    "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "master_leads",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "vertical", "order": "ASCENDING" },
+        { "fieldPath": "email",    "order": "ASCENDING" }
+      ]
+    },
+    {
       "collectionGroup": "routing_queue",
       "queryScope": "COLLECTION",
       "fields": [

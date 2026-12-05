@@ -80,6 +80,7 @@
 const fs    = require('fs');
 const path  = require('path');
 const https = require('https');
+const dns   = require('dns').promises;
 const admin = require('firebase-admin');
 
 admin.initializeApp({ credential: admin.credential.cert(require('./serviceAccountKey.json')) });
@@ -209,15 +210,53 @@ const BLANK_ONLY  = args.includes('--blank-only');
 const DELAY_MS    = 1200;
 const sleep       = ms => new Promise(r => setTimeout(r, ms));
 
+const _mxCache = {};
+async function hasValidMx(email) {
+  if (!email || typeof email !== 'string' || !email.includes('@')) return false;
+  const domain = email.split('@')[1].trim().toLowerCase();
+  if (!domain || !domain.includes('.')) return false;
+  if (domain in _mxCache) return _mxCache[domain];
+  try {
+    const recs = await Promise.race([
+      dns.resolveMx(domain),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 3000)),
+    ]);
+    _mxCache[domain] = Array.isArray(recs) && recs.length > 0;
+  } catch {
+    _mxCache[domain] = false;
+  }
+  return _mxCache[domain];
+}
+
+function isReturnedNameMatch(lead, retFirst, retLast) {
+  const lf = (lead.firstName || '').trim().toLowerCase().replace(/[^a-z]/g, '');
+  const ll = (lead.lastName  || '').trim().toLowerCase().replace(/[^a-z]/g, '');
+  const rf = (retFirst || '').trim().toLowerCase().replace(/[^a-z]/g, '');
+  const rl = (retLast  || '').trim().toLowerCase().replace(/[^a-z]/g, '');
+  if (!ll || !rl) return true; // if either side lacks last name, fall back to platform confidence
+  if (ll !== rl && !ll.includes(rl) && !rl.includes(ll)) return false;
+  if (lf && rf && lf[0] !== rf[0]) return false;
+  return true;
+}
+
+let _apolloCreditsExhausted = false;
+
 // ── Apollo enrichment call ───────────────────────────────────
 // NOTE: Apollo now requires api_key as X-Api-Key header (body param is rejected with 422)
 async function callApollo(lead, d) {
+  if (_apolloCreditsExhausted) return { ok: false, skippedQuota: true };
   return new Promise((resolve) => {
+    const titleHint = d.title || d.specialty || undefined;
+    const phoneDigits = (d.phone || '').replace(/\D/g, '');
     const body = JSON.stringify({
       first_name: d.firstName || '',
       last_name:  d.lastName  || '',
-      organization_name: d.company || '',
-      domain:     '',
+      organization_name: d.company || undefined,
+      title:      titleHint,
+      city:       d.city || undefined,
+      state:      d.state || undefined,
+      phone_number: phoneDigits.length >= 10 ? phoneDigits : undefined,
+      domain:     d.companyDomain || undefined,
       reveal_personal_emails: true,
       // reveal_phone_number: true,  // ← requires webhook_url param (async delivery) — skip
     });
@@ -238,11 +277,18 @@ async function callApollo(lead, d) {
         try {
           const r = JSON.parse(out);
           if (res.statusCode !== 200) {
+            const msg = r.error || r.message || 'unknown';
+            if (res.statusCode === 422 && /credit|limit|insufficient/i.test(String(msg))) {
+              _apolloCreditsExhausted = true;
+            }
             // Surface auth/quota errors without crashing
-            process.stdout.write(`  ⚠️  Apollo HTTP ${res.statusCode}: ${r.error || r.message || 'unknown'}\n`);
+            process.stdout.write(`  ⚠️  Apollo HTTP ${res.statusCode}: ${msg}\n`);
             return resolve({ ok: false });
           }
           const p = r.person || {};
+          if (!isReturnedNameMatch(d, p.first_name, p.last_name)) {
+            return resolve({ ok: false, reason: 'name mismatch rejected' });
+          }
           resolve({
             ok:    !!p.email || !!(p.phone_numbers && p.phone_numbers.length),
             email: p.email || null,
@@ -269,13 +315,32 @@ function getPDL() {
   return pdlClient;
 }
 
+function extractPdlEmail(emails) {
+  if (!Array.isArray(emails) || !emails.length) return null;
+  const preferred = emails.find(e => e && typeof e === 'object' && e.current) || emails[0];
+  if (typeof preferred === 'string') return preferred.trim() || null;
+  if (preferred && typeof preferred === 'object') return (preferred.address || preferred.value || '').trim() || null;
+  return null;
+}
+
+function extractPdlPhone(data) {
+  if (data.mobile_no && typeof data.mobile_no === 'string') return data.mobile_no.trim();
+  const arr = data.phone_numbers;
+  if (!Array.isArray(arr) || !arr.length) return null;
+  const first = arr[0];
+  if (typeof first === 'string') return first.trim() || null;
+  if (first && typeof first === 'object') return (first.number || first.raw_number || '').trim() || null;
+  return null;
+}
+
 async function callPDL(lead, d, sig) {
   try {
     const params = {
       first_name:     d.firstName || undefined,
       last_name:      d.lastName  || undefined,
       company:        d.company   || undefined,
-      location:       d.city && d.state ? `${d.city}, ${d.state}` : undefined,
+      locality:       d.city      || undefined,
+      region:         d.state     || undefined,
       min_likelihood: 3,
     };
     // LinkedIn URL = strongest signal → override others
@@ -288,8 +353,11 @@ async function callPDL(lead, d, sig) {
     const r = await getPDL().person.enrichment(params);
     if (!r || r.status !== 200 || !r.data) return { ok: false };
     const data = r.data;
-    const email = (data.emails && data.emails[0]) || null;
-    const phone = data.mobile_no || (data.phone_numbers && data.phone_numbers[0]) || null;
+    if (!sig.hasLinkedIn && !isReturnedNameMatch(d, data.first_name, data.last_name)) {
+      return { ok: false, reason: 'name mismatch rejected' };
+    }
+    const email = extractPdlEmail(data.emails);
+    const phone = extractPdlPhone(data);
     return {
       ok:      !!(email || phone),
       email,
@@ -470,12 +538,25 @@ async function main() {
       stats[platform].tried++;
 
       if (result.ok) {
+        let verifiedEmail = result.email;
+        if (verifiedEmail) {
+          const mxOk = await hasValidMx(verifiedEmail);
+          if (!mxOk) {
+            process.stdout.write(`  ${lbl} → ⚠️  ${platform} dropped dead-MX email (${verifiedEmail})\n`);
+            verifiedEmail = null;
+          }
+        }
+        if (!verifiedEmail && !result.phone && !result.linkedIn) {
+          stats[platform].miss++;
+          await sleep(DELAY_MS);
+          continue;
+        }
         stats[platform].hit++;
-        const fields = [result.email ? 'email' : '', result.phone ? 'phone' : '', result.linkedIn ? 'li' : ''].filter(Boolean).join('+');
+        const fields = [verifiedEmail ? 'email' : '', result.phone ? 'phone' : '', result.linkedIn ? 'li' : ''].filter(Boolean).join('+');
         console.log(`  ${lbl} → ✅ ${platform.padEnd(10)} ${fields}`);
 
         const update = { _routerEnriched: true, _routerPlatform: platform, _routerEnrichedAt: new Date().toISOString() };
-        if (result.email)   update.email     = result.email;
+        if (verifiedEmail)  update.email     = verifiedEmail;
         if (result.phone)   update.phone     = result.phone;
         if (result.linkedIn && !lead.sig.hasLinkedIn) update.linkedInUrl = result.linkedIn;
         if (result.title)   update.title     = result.title;

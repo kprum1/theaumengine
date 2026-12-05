@@ -18,10 +18,18 @@
 'use strict';
 
 const functions  = require('firebase-functions');
-const { onRequest }    = require('firebase-functions/v2/https');
+const { onRequest, onCall } = require('firebase-functions/v2/https');
 const { onSchedule }   = require('firebase-functions/v2/scheduler');
 const admin      = require('firebase-admin');
 const stripe     = require('stripe');  // Stripe SDK
+const { inferVerticalMeta, enrichLeadRecord } = require('./enrichment');
+const { buildDigestContent } = require('./digest');
+const {
+  CRM_DISPATCH,
+  assertSafeHttpsUrl,
+  normalizeLeadPayload,
+  sanitizeCrmDocSummary,
+} = require('./crm');
 
 admin.initializeApp();
 const db = admin.firestore();
@@ -59,6 +67,68 @@ function computeIdempotencyKey(lead) {
   ].filter(Boolean);
   if (parts.length < 2) throw new Error('Insufficient identity fields');
   return crypto.createHash('sha256').update(parts.join('|')).digest('hex').slice(0,32);
+}
+
+/**
+ * Shared lead document builder for onLeadIngested + alfredIngest.
+ * Adds Click Contacts vertical/property metadata and runs server-side
+ * Apollo/PDL enrichment when both email and phone are missing.
+ */
+async function buildMasterLeadDoc({ lead, idempotencyKey, sanitized, source, now }) {
+  const verticalMeta = inferVerticalMeta({ ...lead, source });
+  const masterLead = {
+    idempotencyKey,
+    firstName:    sanitized.firstName,
+    lastName:     sanitized.lastName,
+    ...(sanitized.cikFlagged ? { needsNameResolution: true, _cikFlagged: true } : {}),
+    email:        normalize.email(lead.email || ''),
+    phone:        normalize.phone(lead.phone || ''),
+    title:        (lead.title || '').trim(),
+    company:      (lead.company || '').trim(),
+    city:         (lead.city || '').trim(),
+    state:        normalize.state(lead.state || ''),
+    ...(lead.zip ? { zip: String(lead.zip).trim() } : {}),
+    ...(lead.propertyAddress ? { propertyAddress: String(lead.propertyAddress).trim() } : {}),
+    ...(lead.homeValue ? { homeValue: Number(lead.homeValue) || null } : {}),
+    ...(lead.coOwner ? { coOwner: String(lead.coOwner).trim() } : {}),
+    ...(lead.propertyPid ? { propertyPid: String(lead.propertyPid).trim() } : {}),
+    estimatedAUM: lead.estimatedAUM || null,
+    niche:        (lead.niche || '').trim(),
+    nicheId:      (lead.nicheId || '').trim(),
+    vertical:     verticalMeta.vertical,
+    verticals:    verticalMeta.verticals,
+    ...(verticalMeta.reNicheId ? { reNicheId: verticalMeta.reNicheId } : {}),
+    ...(verticalMeta.dealSide ? { dealSide: verticalMeta.dealSide } : {}),
+    signals:      lead.signals || {},
+    reasonCodes:  lead.reasonCodes || [],
+    fitScore:     lead.fitScore || null,
+    timingScore:  lead.timingScore || null,
+    source, rawPayload: lead,
+    ownershipStatus: 'unassigned',
+    currentOwnerUid: null, currentOwnerSince: null,
+    masterContactId: null, identityTier: null,
+    ingestedAt: now, updatedAt: now,
+  };
+
+  if (!masterLead.email && !masterLead.phone && lead.autoEnrich !== false) {
+    try {
+      const enr = await enrichLeadRecord(masterLead);
+      if (enr.updated && enr.patch) {
+        if (enr.fields?.email) masterLead.email = normalize.email(enr.fields.email);
+        if (enr.fields?.phone) masterLead.phone = enr.fields.phone;
+        if (enr.fields?.linkedInUrl) masterLead.linkedInUrl = enr.fields.linkedInUrl;
+        if (!masterLead.title && enr.fields?.title) masterLead.title = enr.fields.title;
+        if (!masterLead.company && enr.fields?.company) masterLead.company = enr.fields.company;
+        masterLead.enrichmentStatus = 'enriched';
+        masterLead.enrichedAt = now;
+        masterLead.enrichmentSources = enr.patch.enrichmentSources || [];
+      }
+    } catch (enrErr) {
+      functions.logger.warn('[IngestEnrich] Non-fatal enrichment warning:', enrErr.message);
+    }
+  }
+
+  return masterLead;
 }
 
 async function log(event, payload) {
@@ -114,30 +184,13 @@ exports.onLeadIngested = onRequest({ cors: true }, async (req, res) => {
     const now = new Date().toISOString();
     // C41 Track 3: sanitize CIK identifiers before writing to master_leads
     const sanitized = sanitizeCIK(lead.firstName, lead.lastName);
-    const masterLead = {
+    const masterLead = await buildMasterLeadDoc({
+      lead,
       idempotencyKey,
-      firstName:    sanitized.firstName,
-      lastName:     sanitized.lastName,
-      ...(sanitized.cikFlagged ? { needsNameResolution: true, _cikFlagged: true } : {}),
-      email:        normalize.email(lead.email||''),
-      phone:        normalize.phone(lead.phone||''),
-      title:        (lead.title||'').trim(),
-      company:      (lead.company||'').trim(),
-      city:         (lead.city||'').trim(),
-      state:        normalize.state(lead.state||''),
-      estimatedAUM: lead.estimatedAUM || null,
-      niche:        (lead.niche||'').trim(),
-      nicheId:      (lead.nicheId||'').trim(),
-      signals:      lead.signals || {},
-      reasonCodes:  lead.reasonCodes || [],
-      fitScore:     lead.fitScore || null,
-      timingScore:  lead.timingScore || null,
-      source, rawPayload: lead,
-      ownershipStatus: 'unassigned',
-      currentOwnerUid: null, currentOwnerSince: null,
-      masterContactId: null, identityTier: null,
-      ingestedAt: now, updatedAt: now,
-    };
+      sanitized,
+      source,
+      now,
+    });
     const masterRef = await db.collection('master_leads').add(masterLead);
 
     // Write routing_queue item
@@ -282,16 +335,32 @@ async function runEligibility(lead) {
 
   const eligible = [];
   const leadState = (lead.state || '').toUpperCase();
-  const leadNiche = (lead.nicheId || '').toLowerCase();
+  const leadNiches = [lead.nicheId, lead.reNicheId]
+    .filter(Boolean)
+    .map(n => String(n).toLowerCase());
+  const leadVerticals = (
+    Array.isArray(lead.verticals) && lead.verticals.length
+      ? lead.verticals
+      : [lead.vertical || 'financial_advisor']
+  ).map(v => String(v).toLowerCase());
   const leadAUM   = parseAUM(lead.estimatedAUM);
 
   for (const doc of poolSnap.docs) {
     const ap  = doc.data();
     const uid = doc.id; // advisor_pool/{uid}
 
-    // Gate 1: Niche match — advisor must serve this lead's niche
+    // Gate 0: Vertical match — existing FA advisors without vertical default to 'financial_advisor'
+    const advisorVertical = (ap.vertical || 'financial_advisor').toLowerCase();
+    if (!leadVerticals.includes(advisorVertical)) continue;
+
+    // Gate 1: Niche match — advisor must serve at least one of lead's niches (or 'all')
     const nicheIds = (ap.nicheIds || []).map(n => n.toLowerCase());
-    if (leadNiche && nicheIds.length > 0 && !nicheIds.includes(leadNiche)) continue;
+    if (
+      leadNiches.length > 0 &&
+      nicheIds.length > 0 &&
+      !nicheIds.includes('all') &&
+      !leadNiches.some(ln => nicheIds.includes(ln))
+    ) continue;
 
     // Gate 2: Licensed state match (skip gate if licensedStates not set)
     const licensedStates = ap.licensedStates || [];
@@ -377,12 +446,14 @@ async function runScoring(lead, advisors) {
 
 // ── Scoring sub-functions ───────────────────────────────────
 function scoreNicheMatch(lead, profile) {
-  // Real nicheId matching against advisor_pool nicheIds array.
-  // Exact match = 1.0, no match = 0.1 (soft — still eligible, just scores low).
-  const leadNiche    = (lead.nicheId || '').toLowerCase();
+  // Exact match on primary nicheId or secondary reNicheId = 1.0, else 0.1.
+  const leadNiches = [lead.nicheId, lead.reNicheId]
+    .filter(Boolean)
+    .map(n => String(n).toLowerCase());
   const advisorNiches = (profile.nicheIds || []).map(n => n.toLowerCase());
-  if (!leadNiche || advisorNiches.length === 0) return 0.5; // unknown = neutral
-  return advisorNiches.includes(leadNiche) ? 1.0 : 0.1;
+  if (leadNiches.length === 0 || advisorNiches.length === 0) return 0.5;
+  if (advisorNiches.includes('all')) return 1.0;
+  return leadNiches.some(ln => advisorNiches.includes(ln)) ? 1.0 : 0.1;
 }
 
 function scoreGeoMatch(lead, profile) {
@@ -435,6 +506,8 @@ async function finalizeAssignment(lead, masterLeadId, winner, queueRef) {
     releasedReason:  null,
     previousOwners:  [],
     assignedBy:      'RoutingOrchestrator_v1',
+    ...(lead.vertical ? { vertical: lead.vertical } : {}),
+    ...(lead.reNicheId ? { reNicheId: lead.reNicheId } : {}),
     createdAt:       now,
     updatedAt:       now,
   });
@@ -655,28 +728,14 @@ exports.alfredIngest = onRequest({ cors: false }, async (req, res) => {
       const now      = new Date().toISOString();
       // C41 Track 3: sanitize CIK identifiers
       const sanitized = sanitizeCIK(lead.firstName, lead.lastName);
-      const masterRef = await db.collection('master_leads').add({
+      const masterDoc = await buildMasterLeadDoc({
+        lead,
         idempotencyKey: key,
-        firstName: sanitized.firstName,
-        lastName:  sanitized.lastName,
-        ...(sanitized.cikFlagged ? { needsNameResolution: true, _cikFlagged: true } : {}),
-        email:     normalize.email(lead.email||''),
-        phone:     normalize.phone(lead.phone||''),
-        title:     (lead.title||'').trim(),
-        company:   (lead.company||'').trim(),
-        city:      (lead.city||'').trim(),
-        state:     normalize.state(lead.state||''),
-        niche:     (lead.niche||'').trim(),
-        nicheId:   (lead.nicheId||'').trim(),
-        fitScore:  lead.fitScore || null,
-        timingScore: lead.timingScore || null,
-        signals:   lead.signals || {},
-        reasonCodes: lead.reasonCodes || [],
-        source: 'alfred', rawPayload: lead,
-        ownershipStatus: 'unassigned',
-        currentOwnerUid: null, masterContactId: null,
-        ingestedAt: now, updatedAt: now,
+        sanitized,
+        source: 'alfred',
+        now,
       });
+      const masterRef = await db.collection('master_leads').add(masterDoc);
       const qRef = await db.collection('routing_queue').add({
         masterLeadId: masterRef.id, idempotencyKey: key,
         source: 'alfred', status: 'pending', priority: 60,
@@ -711,107 +770,6 @@ exports.alfredIngest = onRequest({ cors: false }, async (req, res) => {
 // Logs outcome to routing_logs collection.
 // ============================================================
 const { Resend } = require('resend');
-
-function buildDigestHTML(name, dateStr, stats) {
-  const { outreachSent, repliesLogged, meetingsBooked, statusChanges } = stats;
-
-  const statusRows = statusChanges.slice(0, 10).map(e => `
-    <tr>
-      <td style="padding:6px 12px;border-bottom:1px solid #1e293b;color:#cbd5e1;font-size:13px;">
-        Lead ${e.leadId ? e.leadId.slice(0, 8) + '…' : '—'}
-      </td>
-      <td style="padding:6px 12px;border-bottom:1px solid #1e293b;color:#64748b;font-size:13px;">
-        ${e.fromStatus || '—'}
-      </td>
-      <td style="padding:6px 12px;border-bottom:1px solid #1e293b;color:#475569;font-size:13px;">→</td>
-      <td style="padding:6px 12px;border-bottom:1px solid #1e293b;color:#4ade80;font-weight:600;font-size:13px;">
-        ${e.toStatus || '—'}
-      </td>
-    </tr>`).join('');
-
-  const pipelineSection = statusChanges.length > 0 ? `
-    <div style="background:#1e293b;border-radius:12px;padding:20px;margin-bottom:24px;border:1px solid #334155;">
-      <div style="font-size:11px;letter-spacing:2px;text-transform:uppercase;color:#6366f1;margin-bottom:12px;font-weight:600;">
-        ── Pipeline Moves
-      </div>
-      <table style="width:100%;border-collapse:collapse;">
-        ${statusRows}
-      </table>
-    </div>` : `
-    <div style="background:#1e293b;border-radius:12px;padding:16px 20px;margin-bottom:24px;border:1px solid #334155;color:#475569;font-size:13px;text-align:center;">
-      No pipeline moves in the last 24 hours.
-    </div>`;
-
-  return `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1.0">
-  <title>AUM Engine Daily Report</title>
-</head>
-<body style="margin:0;padding:0;background:#0f172a;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#e2e8f0;">
-  <div style="max-width:600px;margin:0 auto;padding:40px 20px;">
-
-    <!-- Header -->
-    <div style="text-align:center;margin-bottom:36px;">
-      <div style="display:inline-block;background:linear-gradient(135deg,#6366f1,#8b5cf6);border-radius:8px;padding:6px 16px;font-size:11px;letter-spacing:3px;text-transform:uppercase;font-weight:700;color:#fff;margin-bottom:16px;">
-        THE AUM ENGINE
-      </div>
-      <h1 style="margin:0;font-size:26px;font-weight:700;color:#f1f5f9;letter-spacing:-0.5px;">
-        Daily Report
-      </h1>
-      <p style="margin:8px 0 0;color:#64748b;font-size:14px;">${dateStr}</p>
-    </div>
-
-    <!-- Greeting -->
-    <p style="color:#94a3b8;margin:0 0 28px;font-size:15px;line-height:1.6;">
-      Hi <strong style="color:#e2e8f0;">${name}</strong>, here's your activity summary for the past 24 hours.
-    </p>
-
-    <!-- Stats Grid -->
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:28px;">
-      <div style="background:#1e293b;border-radius:12px;padding:24px 20px;text-align:center;border:1px solid #334155;">
-        <div style="font-size:36px;font-weight:800;color:#6366f1;line-height:1;">${outreachSent}</div>
-        <div style="font-size:11px;color:#64748b;margin-top:8px;text-transform:uppercase;letter-spacing:1.5px;">📤 Outreach Sent</div>
-      </div>
-      <div style="background:#1e293b;border-radius:12px;padding:24px 20px;text-align:center;border:1px solid #334155;">
-        <div style="font-size:36px;font-weight:800;color:#06b6d4;line-height:1;">${repliesLogged}</div>
-        <div style="font-size:11px;color:#64748b;margin-top:8px;text-transform:uppercase;letter-spacing:1.5px;">💬 Replies Logged</div>
-      </div>
-      <div style="background:#1e293b;border-radius:12px;padding:24px 20px;text-align:center;border:1px solid #334155;">
-        <div style="font-size:36px;font-weight:800;color:#4ade80;line-height:1;">${meetingsBooked}</div>
-        <div style="font-size:11px;color:#64748b;margin-top:8px;text-transform:uppercase;letter-spacing:1.5px;">📅 Meetings Booked</div>
-      </div>
-      <div style="background:#1e293b;border-radius:12px;padding:24px 20px;text-align:center;border:1px solid #334155;">
-        <div style="font-size:36px;font-weight:800;color:#f59e0b;line-height:1;">${statusChanges.length}</div>
-        <div style="font-size:11px;color:#64748b;margin-top:8px;text-transform:uppercase;letter-spacing:1.5px;">🔄 Status Updates</div>
-      </div>
-    </div>
-
-    <!-- Pipeline Moves -->
-    ${pipelineSection}
-
-    <!-- CTA Button -->
-    <div style="text-align:center;margin-bottom:32px;">
-      <a href="https://theaumengine.web.app"
-         style="display:inline-block;background:linear-gradient(135deg,#6366f1,#8b5cf6);color:#fff;text-decoration:none;padding:14px 40px;border-radius:8px;font-weight:600;font-size:15px;letter-spacing:0.3px;">
-        View Full Pipeline →
-      </a>
-    </div>
-
-    <!-- Footer -->
-    <div style="text-align:center;color:#475569;font-size:12px;border-top:1px solid #1e293b;padding-top:24px;line-height:1.8;">
-      <p style="margin:0;">
-        Sent by <a href="https://theaumengine.web.app" style="color:#6366f1;text-decoration:none;font-weight:600;">The AUM Engine</a>
-      </p>
-      <p style="margin:4px 0 0;">kosal@fin-tegration.com</p>
-      <p style="margin:8px 0 0;color:#334155;">You're receiving this because you're an active AUM Engine pilot advisor.</p>
-    </div>
-
-  </div>
-</body>
-</html>`;
-}
 
 exports.sendDailyDigest = onSchedule('0 12 * * *', async (event) => {
   console.info('[DigestCron] ⏰ Daily digest starting…');
@@ -858,58 +816,26 @@ exports.sendDailyDigest = onSchedule('0 12 * * *', async (event) => {
   for (const uid of uids) {
     const events = byAdvisor[uid];
     try {
-      // Resolve advisor email + name from Firebase Auth
-      const userRecord = await admin.auth().getUser(uid);
+      const [userRecord, poolSnap] = await Promise.all([
+        admin.auth().getUser(uid),
+        db.collection('advisor_pool').doc(uid).get(),
+      ]);
       const email = userRecord.email;
       if (!email) { console.warn(`[DigestCron] No email for uid ${uid} — skip`); continue; }
-      const name = userRecord.displayName || email.split('@')[0];
-
-      // Tally event types
-      const outreachSent    = events.filter(e => e.event === 'outreach_sent').length;
-      const repliesLogged   = events.filter(e => e.event === 'reply_logged').length;
-      const meetingsBooked  = events.filter(e => e.event === 'meeting_booked').length;
-      const statusChanges   = events.filter(e => e.event === 'lead_status_changed');
-
-      // Plain-text fallback
-      const statusLines = statusChanges.slice(0, 10)
-        .map(e => `  • Lead ${e.leadId || '?'} → ${e.toStatus || 'updated'}`)
-        .join('\n') || '  (none)';
-
-      const text = [
-        `AUM Engine Daily Report — ${dateStr}`,
-        '',
-        `Hi ${name},`,
-        '',
-        `Here's your activity summary for the past 24 hours:`,
-        '',
-        `📤 Outreach Sent:    ${outreachSent}`,
-        `💬 Replies Logged:   ${repliesLogged}`,
-        `📅 Meetings Booked:  ${meetingsBooked}`,
-        `🔄 Status Updates:   ${statusChanges.length}`,
-        '',
-        '── Pipeline Moves ──────────────────────',
-        statusLines,
-        '',
-        'View your full pipeline:',
-        'https://theaumengine.web.app',
-        '',
-        '— The AUM Engine',
-      ].join('\n');
-
-      const html = buildDigestHTML(name, dateStr, {
-        outreachSent, repliesLogged, meetingsBooked, statusChanges,
-      });
+      const name     = userRecord.displayName || email.split('@')[0];
+      const poolData = poolSnap.exists ? poolSnap.data() : {};
+      const digest   = buildDigestContent(name, dateStr, events, poolData);
 
       await resend.emails.send({
-        from:    `${process.env.DIGEST_FROM_NAME || 'The AUM Engine'} <hello@theaumengine.com>`,
+        from:    `${digest.brand.fromName} <hello@theaumengine.com>`,
         to:      email,
-        subject: `📊 Your AUM Engine Daily Report — ${dateStr}`,
-        text,
-        html,
+        subject: digest.subject,
+        text:    digest.text,
+        html:    digest.html,
       });
 
       sent++;
-      console.info(`[DigestCron] ✅ Sent to ${email} (${outreachSent} sent, ${meetingsBooked} booked)`);
+      console.info(`[DigestCron] ✅ Sent ${digest.brand.brandName} digest to ${email} (${digest.stats.outreachSent} sent, ${digest.stats.meetingsBooked} booked)`);
 
     } catch (e) {
       failed++;
@@ -920,7 +846,7 @@ exports.sendDailyDigest = onSchedule('0 12 * * *', async (event) => {
   // Audit log
   await db.collection('routing_logs').add({
     event:         'daily_digest_sent',
-    agentId:       'sendDailyDigest_v1',
+    agentId:       'sendDailyDigest_v2',
     advisorCount:  uids.length,
     sent,
     failed,
@@ -953,8 +879,6 @@ exports.sendDailyDigest = onSchedule('0 12 * * *', async (event) => {
 // OPERATOR BYPASS:
 //   kosal@fin-tegration.com skips assignment check — gets all docs.
 // ============================================================
-const { onCall } = require('firebase-functions/v2/https');
-
 exports.getLeadsByIds = onCall({ enforceAppCheck: false }, async (req) => {
   if (!req.auth) {
     throw new functions.https.HttpsError('unauthenticated', 'Authentication required.');
@@ -964,7 +888,8 @@ exports.getLeadsByIds = onCall({ enforceAppCheck: false }, async (req) => {
   const callerEmail = req.auth.token.email || '';
   const isOperator  = ['kosal@fin-tegration.com', 'kprum1@gmail.com', 'kerby@kerbyandcristina.com'].includes(callerEmail.toLowerCase());
 
-  const { ids, advisorMode } = req.data;
+  const { ids, advisorMode, vertical } = req.data || {};
+  const requestedVertical = typeof vertical === 'string' ? vertical.trim().toLowerCase() : '';
 
   // ── ADVISOR MODE: no ids needed — CF loads everything server-side ──────
   // Called with { advisorMode: true } from db.js Step 1+2 combined.
@@ -980,25 +905,68 @@ exports.getLeadsByIds = onCall({ enforceAppCheck: false }, async (req) => {
       .limit(1000)
       .get();
 
-    // Operator view: if operator has < 10 direct assignments, load up to 1,000 enriched master_leads
+    // Operator view: if operator has < 10 direct assignments, load up to 1,000 leads
     if (isOperator && assignSnap.size < 10) {
-      const opSnap = await db.collection('master_leads')
-        .where('enrichmentStatus', '==', 'enriched')
-        .limit(1000)
-        .get();
+      let rawDocs;
+      if (requestedVertical === 'real_estate') {
+        const [phoneSnap, emailSnap, baseSnap] = await Promise.all([
+          db.collection('master_leads')
+            .where('vertical', '==', 'real_estate')
+            .where('phone', '>', '')
+            .limit(800)
+            .get()
+            .catch(() => ({ docs: [] })),
+          db.collection('master_leads')
+            .where('vertical', '==', 'real_estate')
+            .where('email', '>', '')
+            .limit(200)
+            .get()
+            .catch(() => ({ docs: [] })),
+          db.collection('master_leads')
+            .where('vertical', '==', 'real_estate')
+            .limit(1000)
+            .get(),
+        ]);
+        const byId = new Map();
+        for (const snap of [phoneSnap, emailSnap, baseSnap]) {
+          for (const d of snap.docs) {
+            if (!byId.has(d.id)) byId.set(d.id, { id: d.id, ...d.data() });
+          }
+        }
+        // Sort enriched + direct-contact records first, then highest property value
+        rawDocs = [...byId.values()]
+          .sort((a, b) => {
+            const rankA = (a.email && a.phone ? 4 : (a.email || a.phone ? 2 : 0)) + (a.enrichmentStatus === 'enriched' ? 1 : 0);
+            const rankB = (b.email && b.phone ? 4 : (b.email || b.phone ? 2 : 0)) + (b.enrichmentStatus === 'enriched' ? 1 : 0);
+            if (rankB !== rankA) return rankB - rankA;
+            return Number(b.homeValue || 0) - Number(a.homeValue || 0);
+          })
+          .slice(0, 1000);
+      } else {
+        const opSnap = await db.collection('master_leads')
+          .where('enrichmentStatus', '==', 'enriched')
+          .limit(1000)
+          .get();
+        rawDocs = opSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+      }
       const opLeads = [];
       const opAssignments = [];
-      opSnap.docs.forEach(d => {
-        const data = { id: d.id, ...d.data() };
+      rawDocs.forEach(data => {
         if (!data.firstName && !data.fullName && !data.company && !data.firmName) return;
         opLeads.push(data);
         opAssignments.push({
-          assignmentId: d.id,
-          masterLeadId: d.id,
+          assignmentId: data.id,
+          masterLeadId: data.id,
           ownerUid: uid,
           ownershipStatus: 'active',
           status: data.status || 'New',
           priorityScore: data.priorityScore || data.fitScore || 75,
+          ...(data.vertical ? { vertical: data.vertical } : {}),
+          ...(data.verticals ? { verticals: data.verticals } : {}),
+          ...(data.reNicheId ? { reNicheId: data.reNicheId } : {}),
+          ...(data.dealSide ? { dealSide: data.dealSide } : {}),
+          ...(data.coOwner ? { coOwner: data.coOwner } : {}),
+          ...(data.propertyPid ? { propertyPid: data.propertyPid } : {}),
         });
       });
       return {
@@ -1110,31 +1078,43 @@ exports.createCheckoutSession = onRequest({ cors: true }, async (req, res) => {
   }
 
   const stripeClient = stripe(stripeKey);
-  const { email } = req.body || {};
+  const { email, app, vertical, firmName, geography, nicheIds } = req.body || {};
+  const isClickContacts = app === 'click_contacts' || vertical === 'real_estate';
+  const baseUrl         = isClickContacts ? 'https://click-contacts.web.app' : 'https://theaumengine.web.app';
+  const resolvedVert    = vertical || (isClickContacts ? 'real_estate' : 'financial_advisor');
 
   try {
     const session = await stripeClient.checkout.sessions.create({
       payment_method_types: ['card'],
       mode: 'payment',
-      customer_email: email || undefined,  // pre-fill email if provided
+      customer_email: email || undefined,
       line_items: [
         {
           price_data: {
             currency: 'usd',
-            unit_amount: 50000,  // $500.00 in cents
+            unit_amount: 50000,
             product_data: {
-              name: 'The AUM Engine — Founding Cohort Access',
-              description: 'One-time setup fee. Includes onboarding, niche configuration, and your first batch of exclusive niche-qualified prospects.',
-              images: ['https://theaumengine.web.app/assets/og-image.png'],
+              name: isClickContacts ? 'Click Contacts — Click Suite Seat' : 'The AUM Engine — Founding Cohort Access',
+              description: isClickContacts
+                ? 'Territory provisioning, Real Estate & Advisor niche targeting, outreach studio, and Click Contracts handoff.'
+                : 'One-time setup fee. Includes onboarding, niche configuration, and your first batch of exclusive niche-qualified prospects.',
+              ...(!isClickContacts ? { images: ['https://theaumengine.web.app/assets/og-image.png'] } : {}),
             },
           },
           quantity: 1,
         },
       ],
-      success_url: 'https://theaumengine.web.app/?payment=success&session_id={CHECKOUT_SESSION_ID}',
-      cancel_url:  'https://theaumengine.web.app/?payment=cancelled',
-      // Store the customer email in metadata so the webhook can retrieve it
-      metadata: { source: 'founding_cohort', requested_email: email || '' },
+      success_url: `${baseUrl}/?payment=success&session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url:  `${baseUrl}/?payment=cancelled`,
+      metadata: {
+        source:          isClickContacts ? 'click_contacts_checkout' : 'founding_cohort',
+        app:             isClickContacts ? 'click_contacts' : 'aum_engine',
+        vertical:        resolvedVert,
+        requested_email: email || '',
+        firmName:        String(firmName || '').slice(0, 120),
+        geography:       String(geography || '').slice(0, 120),
+        nicheIds:        Array.isArray(nicheIds) ? nicheIds.join(',').slice(0, 200) : '',
+      },
     });
 
     console.info('[Stripe] Checkout session created:', session.id, 'for', email || 'unknown');
@@ -1218,25 +1198,29 @@ exports.stripeWebhook = onRequest({ cors: false, rawBody: true }, async (req, re
         return res.status(200).send('OK (already exists)');
       }
 
-      const now = new Date().toISOString();
+      const now      = new Date().toISOString();
+      const meta     = session.metadata || {};
+      const metaNicheIds = meta.nicheIds ? String(meta.nicheIds).split(',').map(s => s.trim()).filter(Boolean) : [];
 
       // Write provisional record to advisor_pool_pending
-      // This is keyed by email (not UID) — auth.js matches on first Gmail login
+      // This is keyed by email (not UID) — auth.js matches on first login
       // and promotes to advisor_pool with real UID as the doc ID
       await db.collection('advisor_pool_pending').doc(customerEmail.replace('@', '_at_')).set({
         email:              customerEmail,
-        status:             'pending_gmail',       // waiting for first Gmail sign-in
+        status:             'pending_gmail',
         stripeSessionId:    sessionId,
         amountPaidCents:    amountPaid,
-        source:             'stripe_checkout',
+        source:             meta.source || 'stripe_checkout',
+        app:                meta.app || 'aum_engine',
+        vertical:           meta.vertical || 'financial_advisor',
         cohort:             'Cohort-2-2026',
-        nicheIds:           [],                    // set during onboarding wizard
+        nicheIds:           metaNicheIds,
         activeLeadCap:      25,
         calendarCapacity:   8,
-        eligibleForRouting: false,                 // true AFTER onboarding completes
+        eligibleForRouting: false,
         routingTier:        'standard',
-        firmName:           '',                    // filled in onboarding
-        geography:          '',
+        firmName:           meta.firmName || '',
+        geography:          meta.geography || '',
         createdAt:          now,
         updatedAt:          now,
       });
@@ -1427,5 +1411,222 @@ exports.syncWholesalerPipeline = onCall({ enforceAppCheck: false }, async (req) 
 
   const snap = await ref.get();
   return { ok: true, items: snap.exists ? (snap.data().items || []) : null };
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// AGENT 12: enrichLeadOnDemand — Server-Side Apollo + PDL Enrichment
+// ═══════════════════════════════════════════════════════════════════════════
+exports.enrichLeadOnDemand = onCall({ enforceAppCheck: false }, async (req) => {
+  if (!req.auth) {
+    throw new functions.https.HttpsError('unauthenticated', 'Authentication required.');
+  }
+  const callerUid   = req.auth.uid;
+  const callerEmail = (req.auth.token.email || '').toLowerCase();
+  const isOperator  = OPERATOR_ALLOWLIST.includes(callerEmail);
+  const { masterLeadId, force } = req.data || {};
+
+  if (!masterLeadId || typeof masterLeadId !== 'string') {
+    throw new functions.https.HttpsError('invalid-argument', 'masterLeadId is required.');
+  }
+
+  if (!isOperator) {
+    const assignSnap = await db.collection('lead_assignments')
+      .where('ownerUid', '==', callerUid)
+      .where('masterLeadId', '==', masterLeadId)
+      .limit(1)
+      .get();
+    if (assignSnap.empty) {
+      throw new functions.https.HttpsError('permission-denied', 'Not authorized to enrich this contact.');
+    }
+  }
+
+  const leadRef  = db.collection('master_leads').doc(masterLeadId);
+  const leadSnap = await leadRef.get();
+  if (!leadSnap.exists) {
+    throw new functions.https.HttpsError('not-found', 'Contact not found.');
+  }
+
+  const leadData = { id: leadSnap.id, ...leadSnap.data() };
+  if (leadData.email && leadData.phone && !(force && isOperator)) {
+    return {
+      ok: true,
+      updated: false,
+      alreadyComplete: true,
+      fields: {
+        email: leadData.email,
+        phone: leadData.phone,
+        linkedInUrl: leadData.linkedInUrl || '',
+      },
+      providers: [],
+    };
+  }
+
+  const result = await enrichLeadRecord(leadData);
+  if (result.updated && result.patch) {
+    await leadRef.update(result.patch);
+    await log('lead_enriched', {
+      masterLeadId,
+      ownerUid: callerUid,
+      sources: result.patch.enrichmentSources || [],
+      agentId: 'enrichLeadOnDemand_v1',
+      detail: `Enriched via ${(result.patch.enrichmentSources || []).join(', ') || 'none'}`,
+    });
+  }
+
+  return {
+    ok: true,
+    updated: result.updated,
+    skipped: result.skipped || null,
+    fields: result.fields || {},
+    providers: (result.providers || []).map(p => ({
+      provider: p.provider,
+      matched: Boolean(p.matched),
+      skipped: p.skipped || null,
+      status: p.status || null,
+      reason: p.reason || p.rejected || null,
+    })),
+  };
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// AGENT 13: CRM Integrations (HubSpot, Salesforce, Follow Up Boss, Webhook)
+// Credentials live in Admin-SDK-only `crm_secrets/{uid}` (never client-readable).
+// Automatically migrates any legacy `users/{uid}/data/crmIntegrations` doc on access.
+// ═══════════════════════════════════════════════════════════════════════════
+async function _loadUserCrmSecrets(uid) {
+  const secretRef = db.collection('crm_secrets').doc(uid);
+  const secretSnap = await secretRef.get();
+  if (secretSnap.exists) return secretSnap.data() || {};
+
+  const legacyRef = db.collection('users').doc(uid).collection('data').doc('crmIntegrations');
+  const legacySnap = await legacyRef.get();
+  if (!legacySnap.exists) return {};
+
+  const data = legacySnap.data() || {};
+  await secretRef.set(data, { merge: true });
+  await legacyRef.delete().catch(() => {});
+  return data;
+}
+
+exports.saveCrmIntegrations = onCall({ enforceAppCheck: false }, async (req) => {
+  if (!req.auth) {
+    throw new functions.https.HttpsError('unauthenticated', 'Authentication required.');
+  }
+  const uid  = req.auth.uid;
+  const data = req.data || {};
+  const ref  = db.collection('crm_secrets').doc(uid);
+  const existing = await _loadUserCrmSecrets(uid);
+  const next = {
+    hubspot:      { ...(existing.hubspot || {}) },
+    salesforce:   { ...(existing.salesforce || {}) },
+    followupboss: { ...(existing.followupboss || {}) },
+    webhook:      { ...(existing.webhook || {}) },
+    updatedAt:    new Date().toISOString(),
+  };
+
+  try {
+    if (data.hubspot?.clear) {
+      next.hubspot = {};
+    } else if (typeof data.hubspot?.accessToken === 'string' && data.hubspot.accessToken.trim()) {
+      next.hubspot.accessToken = data.hubspot.accessToken.trim();
+    }
+
+    if (data.salesforce?.clear) {
+      next.salesforce = {};
+    } else if (data.salesforce) {
+      if (typeof data.salesforce.instanceUrl === 'string' && data.salesforce.instanceUrl.trim()) {
+        next.salesforce.instanceUrl = assertSafeHttpsUrl(data.salesforce.instanceUrl, 'Salesforce Instance URL');
+      }
+      if (typeof data.salesforce.accessToken === 'string' && data.salesforce.accessToken.trim()) {
+        next.salesforce.accessToken = data.salesforce.accessToken.trim();
+      }
+    }
+
+    if (data.followupboss?.clear) {
+      next.followupboss = {};
+    } else if (typeof data.followupboss?.apiKey === 'string' && data.followupboss.apiKey.trim()) {
+      next.followupboss.apiKey = data.followupboss.apiKey.trim();
+    }
+
+    if (data.webhook?.clear) {
+      next.webhook = {};
+    } else if (data.webhook) {
+      if (typeof data.webhook.webhookUrl === 'string' && data.webhook.webhookUrl.trim()) {
+        next.webhook.webhookUrl = assertSafeHttpsUrl(data.webhook.webhookUrl, 'Webhook URL');
+      }
+      if (typeof data.webhook.webhookSecret === 'string' && data.webhook.webhookSecret.trim()) {
+        next.webhook.webhookSecret = data.webhook.webhookSecret.trim();
+      }
+    }
+  } catch (err) {
+    throw new functions.https.HttpsError('invalid-argument', err.message);
+  }
+
+  await ref.set(next);
+  await db.collection('users').doc(uid).collection('data').doc('crmIntegrations').delete().catch(() => {});
+  return { ok: true, summary: sanitizeCrmDocSummary(next) };
+});
+
+exports.getCrmIntegrationStatus = onCall({ enforceAppCheck: false }, async (req) => {
+  if (!req.auth) {
+    throw new functions.https.HttpsError('unauthenticated', 'Authentication required.');
+  }
+  const docData = await _loadUserCrmSecrets(req.auth.uid);
+  return { ok: true, summary: sanitizeCrmDocSummary(docData) };
+});
+
+exports.syncLeadToCRM = onCall({ enforceAppCheck: false }, async (req) => {
+  if (!req.auth) {
+    throw new functions.https.HttpsError('unauthenticated', 'Authentication required.');
+  }
+  const callerUid   = req.auth.uid;
+  const callerEmail = (req.auth.token.email || '').toLowerCase();
+  const isOperator  = OPERATOR_ALLOWLIST.includes(callerEmail);
+  const { provider, masterLeadId, lead = {} } = req.data || {};
+  const key = typeof provider === 'string' ? provider.trim().toLowerCase() : '';
+  const handler = CRM_DISPATCH[key];
+
+  if (!handler) {
+    throw new functions.https.HttpsError('invalid-argument', `Unsupported CRM provider "${provider}".`);
+  }
+
+  const credsDoc = await _loadUserCrmSecrets(callerUid);
+  const providerCreds = credsDoc[key];
+  if (!providerCreds || Object.keys(providerCreds).length === 0) {
+    throw new functions.https.HttpsError('failed-precondition', `${key} is not configured in Settings yet.`);
+  }
+
+  let serverLead = {};
+  if (masterLeadId && typeof masterLeadId === 'string') {
+    if (!isOperator) {
+      const assignSnap = await db.collection('lead_assignments')
+        .where('ownerUid', '==', callerUid)
+        .where('masterLeadId', '==', masterLeadId)
+        .limit(1)
+        .get();
+      if (assignSnap.empty) {
+        throw new functions.https.HttpsError('permission-denied', 'Not authorized to sync this lead.');
+      }
+    }
+    const mlSnap = await db.collection('master_leads').doc(masterLeadId).get();
+    if (mlSnap.exists) serverLead = { masterLeadId: mlSnap.id, ...mlSnap.data() };
+  }
+
+  const mergedLead = normalizeLeadPayload({ ...serverLead, ...lead, masterLeadId: masterLeadId || lead.masterLeadId });
+
+  try {
+    const syncRes = await handler(mergedLead, providerCreds, callerEmail);
+    await log('crm_sync', {
+      provider: key,
+      ownerUid: callerUid,
+      masterLeadId: mergedLead.id || null,
+      remoteId: syncRes.remoteId || null,
+      agentId: 'syncLeadToCRM_v1',
+      detail: syncRes.message,
+    });
+    return syncRes;
+  } catch (err) {
+    throw new functions.https.HttpsError('failed-precondition', err.message || 'CRM sync failed.');
+  }
 });
 

@@ -241,8 +241,12 @@ function parseXLSX(xlsxPath, targetStates) {
       zip,
 
       // Niche
-      niche:   'Real Estate Developers',
-      nicheId: 're-developers',
+      niche:     'Real Estate Developers',
+      nicheId:   're-developers',
+      vertical:  'real_estate',
+      verticals: ['real_estate', 'financial_advisor'],
+      reNicheId: 're-developers',
+      dealSide:  'Listing',
 
       // AUM
       estimatedAUM:  aum,
