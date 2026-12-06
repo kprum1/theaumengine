@@ -36,6 +36,11 @@ const {
   fetchStreetViewPreview,
   formatGoogleAdsDataManagerPayload,
 } = require('./google_stack');
+const {
+  verifyClickContractsSignature,
+  normalizeClickContractsWebhookPayload,
+  applyClickContractsStageUpdate,
+} = require('./click_contracts');
 
 admin.initializeApp();
 const db = admin.firestore();
@@ -1087,38 +1092,49 @@ exports.createCheckoutSession = onRequest({ cors: true }, async (req, res) => {
   }
 
   const stripeClient = stripe(stripeKey);
-  const { email, app, vertical, firmName, geography, nicheIds } = req.body || {};
+  const { email, app, vertical, firmName, geography, nicheIds, plan } = req.body || {};
   const isClickContacts = app === 'click_contacts' || vertical === 'real_estate';
   const baseUrl         = isClickContacts ? 'https://click-contacts.web.app' : 'https://theaumengine.web.app';
   const resolvedVert    = vertical || (isClickContacts ? 'real_estate' : 'financial_advisor');
+  const resolvedPlan    = String(plan || '').trim().toLowerCase() === 'team' ? 'team' : 'solo';
+
+  const configuredPriceId = isClickContacts
+    ? (resolvedPlan === 'team' ? process.env.STRIPE_PRICE_ID_CC_TEAM : process.env.STRIPE_PRICE_ID_CC_SOLO)
+    : null;
+  const unitAmountCents = (isClickContacts && resolvedPlan === 'team') ? 125000 : 50000;
+
+  const lineItem = configuredPriceId
+    ? { price: configuredPriceId.trim(), quantity: 1 }
+    : {
+        price_data: {
+          currency: 'usd',
+          unit_amount: unitAmountCents,
+          product_data: {
+            name: isClickContacts
+              ? (resolvedPlan === 'team' ? 'Click Contacts — Team Seat' : 'Click Contacts — Solo Seat')
+              : 'The AUM Engine — Founding Cohort Access',
+            description: isClickContacts
+              ? 'Territory provisioning, Real Estate & Advisor niche targeting, outreach studio, and Click Contracts handoff.'
+              : 'One-time setup fee. Includes onboarding, niche configuration, and your first batch of exclusive niche-qualified prospects.',
+            ...(!isClickContacts ? { images: ['https://theaumengine.web.app/assets/og-image.png'] } : {}),
+          },
+        },
+        quantity: 1,
+      };
 
   try {
     const session = await stripeClient.checkout.sessions.create({
       payment_method_types: ['card'],
       mode: 'payment',
       customer_email: email || undefined,
-      line_items: [
-        {
-          price_data: {
-            currency: 'usd',
-            unit_amount: 50000,
-            product_data: {
-              name: isClickContacts ? 'Click Contacts — Click Suite Seat' : 'The AUM Engine — Founding Cohort Access',
-              description: isClickContacts
-                ? 'Territory provisioning, Real Estate & Advisor niche targeting, outreach studio, and Click Contracts handoff.'
-                : 'One-time setup fee. Includes onboarding, niche configuration, and your first batch of exclusive niche-qualified prospects.',
-              ...(!isClickContacts ? { images: ['https://theaumengine.web.app/assets/og-image.png'] } : {}),
-            },
-          },
-          quantity: 1,
-        },
-      ],
+      line_items: [lineItem],
       success_url: `${baseUrl}/?payment=success&session_id={CHECKOUT_SESSION_ID}`,
       cancel_url:  `${baseUrl}/?payment=cancelled`,
       metadata: {
         source:          isClickContacts ? 'click_contacts_checkout' : 'founding_cohort',
         app:             isClickContacts ? 'click_contacts' : 'aum_engine',
         vertical:        resolvedVert,
+        plan:            isClickContacts ? resolvedPlan : 'founding_cohort',
         requested_email: email || '',
         firmName:        String(firmName || '').slice(0, 120),
         geography:       String(geography || '').slice(0, 120),
@@ -1734,5 +1750,80 @@ exports.exportAdsConversions = onCall({ enforceAppCheck: false }, async (req) =>
     apiUploadConfigured: Boolean(process.env.GOOGLE_ADS_DEVELOPER_TOKEN && process.env.GOOGLE_ADS_REFRESH_TOKEN),
     ...formatted,
   };
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// AGENT 15: clickContractsWebhook — Inbound Deal Stage Sync (HMAC-SHA256)
+// POST /clickContractsWebhook
+// Header: X-ClickContracts-Signature: sha256=<hex>
+// ═══════════════════════════════════════════════════════════════════════════
+exports.clickContractsWebhook = onRequest({ cors: false, rawBody: true }, async (req, res) => {
+  if (req.method !== 'POST') {
+    return res.status(405).json({ error: 'Method not allowed — use POST' });
+  }
+
+  const webhookSecret = process.env.CLICK_CONTRACTS_WEBHOOK_SECRET;
+  if (!webhookSecret || !String(webhookSecret).trim()) {
+    return res.status(503).json({
+      error: 'CLICK_CONTRACTS_WEBHOOK_SECRET not configured yet in functions/.env',
+    });
+  }
+
+  const sigHeader = req.get('x-clickcontracts-signature') || req.get('x-signature-256') || '';
+  if (!verifyClickContractsSignature(req.rawBody || JSON.stringify(req.body || {}), sigHeader, webhookSecret)) {
+    return res.status(401).json({ error: 'Invalid webhook signature' });
+  }
+
+  let update;
+  try {
+    update = normalizeClickContractsWebhookPayload(req.body || {});
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+
+  const caRef = db.collection('users').doc(update.ownerUid).collection('data').doc('clickAnalytics');
+  try {
+    const result = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(caRef);
+      const existing = snap.exists ? (snap.data()?.handoffs || []) : [];
+      const applied = applyClickContractsStageUpdate(existing, update);
+      if (!applied.matched) return { matched: false };
+
+      tx.set(caRef, {
+        handoffs: applied.handoffs,
+        updatedAt: new Date().toISOString(),
+      }, { merge: true });
+      return { matched: true, updatedRecord: applied.updatedRecord };
+    });
+
+    if (!result.matched) {
+      return res.status(404).json({ error: 'Matching Click Contracts handoff record not found' });
+    }
+
+    await Promise.all([
+      db.collection('funnel_events').add({
+        event: 'click_contracts_stage_synced',
+        advisorUid: update.ownerUid,
+        prospectId: result.updatedRecord.prospectId || null,
+        stage: update.stage,
+        externalDealId: update.externalDealId || null,
+        app: 'click-contacts',
+        ts: new Date().toISOString(),
+      }),
+      log('click_contracts_webhook', {
+        ownerUid: update.ownerUid,
+        handoffId: result.updatedRecord.id || null,
+        stage: update.stage,
+        externalDealId: update.externalDealId || null,
+        agentId: 'clickContractsWebhook_v1',
+        detail: `Synced Click Contracts stage -> ${update.stage}`,
+      }),
+    ]);
+
+    return res.status(200).json({ ok: true, handoff: result.updatedRecord });
+  } catch (err) {
+    console.error('[clickContractsWebhook] Error:', err);
+    return res.status(500).json({ error: 'Internal webhook error' });
+  }
 });
 
