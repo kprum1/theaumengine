@@ -124,7 +124,7 @@ function parseSaleDate(s) {
 //   "SMITH JOHN A & JANE B"  → firstName=John, lastName=Smith
 //   "ANDERSON KAREN M"       → firstName=Karen, lastName=Anderson
 //   "BLACK HILLS LLC"        → skip (non-individual)
-const LLC_PATTERNS = /\b(LLC|INC|CORP|LTD|TRUST|FOUNDATION|PROPERTIES|HOLDINGS|INVESTMENT|REALTY|CHURCH|COUNTY|CITY OF|STATE OF)\b/i;
+const LLC_PATTERNS = /\b(LLC|INC|CORP|LTD|TRUST|TRUSTEE|TR|FOUNDATION|PROPERTIES|HOLDINGS|INVESTMENT|REALTY|CHURCH|COUNTY|CITY OF|STATE OF)\b/i;
 
 function parseName(ownerNm) {
   if (!ownerNm) return null;

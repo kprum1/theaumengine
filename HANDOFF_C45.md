@@ -52,7 +52,7 @@ Built `scripts/agent_pdl_linkedin_enrich.js` — targets leads with LinkedIn URL
 ### 4. NinjaPear (Proxycurl) Setup (P1-3 partial)
 - Signed up at nubela.co — **email verification pending** as of session end
 - API key saved: `scripts/config/proxycurl.json`
-- Key: `3178923807134b61aa7f7ed658139918`
+- Key: `[REDACTED — revoke/rotate in Nubela/NinjaPear dashboard]`
 - **Critical discovery:** Old Proxycurl `/proxycurl/api/v2/` endpoint is fully sunsetted (HTTP 410 `API_SUNSET`). New API is NinjaPear — docs at https://nubela.co/docs
 - Script `scripts/agent_proxycurl_enrich.js` needs endpoint URL updated once account is verified
 - Remaining targets: 11 LinkedIn-only leads (mostly pro-athletes)
@@ -197,7 +197,7 @@ node scripts/smart_enrich_router.js --blank-only --limit 500
 |---|---|---|
 | Apollo | `scripts/config/apollo.json` | `busq9FSqN3W7Oe6PGiiQOA` |
 | PDL | `scripts/config/pdl.json` | `01147ca0...` (Pro plan, 76/387 credits) |
-| NinjaPear | `scripts/config/proxycurl.json` | `3178923807134b61aa7f7ed658139918` (verify email first) |
+| NinjaPear | `scripts/config/proxycurl.json` | `[REDACTED — revoke/rotate in Nubela/NinjaPear dashboard]` (verify email first) |
 | Firebase | `scripts/serviceAccountKey.json` | Admin SDK key |
 
 ---
