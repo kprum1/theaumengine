@@ -23,7 +23,6 @@ const { onSchedule }   = require('firebase-functions/v2/scheduler');
 const admin      = require('firebase-admin');
 const stripe     = require('stripe');  // Stripe SDK
 const { inferVerticalMeta, enrichLeadRecord } = require('./enrichment');
-const { buildDigestContent } = require('./digest');
 const {
   saveCrmConfig,
   getCrmStatus,
@@ -33,8 +32,20 @@ const {
   generateAdCopy,
   getStreetView,
   exportAds,
+  searchLeads,
   handleClickContractsWebhook,
 } = require('./lib/service_handlers');
+const {
+  computeServiceStates,
+  extractQueueLeadStates,
+  getCandidateAdvisorsForLead,
+  queryShardedAdvisorPool,
+} = require('./lib/routing_sharding');
+const {
+  dispatchDigestBatches,
+  processDigestBatch,
+  verifyDigestWorkerSignature,
+} = require('./lib/digest_dispatcher');
 const {
   DEFAULT_OPERATOR_ALLOWLIST,
   getAllDocsByRefs,
@@ -276,22 +287,18 @@ exports.processRoutingQueue = onSchedule('every 5 minutes', async (event) => {
       return;
     }
 
-    const [routingContext, prefetchedLeadsMap] = await Promise.all([
-      _loadRoutingTickContext(),
-      fetchMasterLeadsMap(db, queueDocs.map(d => d.data()?.masterLeadId), 200),
-    ]);
+    const prefetchedLeadsMap = await fetchMasterLeadsMap(db, queueDocs.map(d => d.data()?.masterLeadId), 200);
+    const leadStates = extractQueueLeadStates(prefetchedLeadsMap);
+    const routingContext = await _loadRoutingTickContext(leadStates);
 
     for (const queueDoc of queueDocs) {
       await processQueueItem(queueDoc, routingContext, prefetchedLeadsMap);
     }
   });
 
-async function _loadRoutingTickContext() {
-  const [poolSnap, policySnap] = await Promise.all([
-    db.collection('advisor_pool')
-      .where('eligibleForRouting', '==', true)
-      .select('vertical', 'verticals', 'nicheIds', 'licensedStates', 'activeLeadCap', 'capPolicy', 'targetAUMBands', 'firmName', 'activeLeadCount')
-      .get(),
+async function _loadRoutingTickContext(leadStates = []) {
+  const [shardResult, policySnap] = await Promise.all([
+    queryShardedAdvisorPool(db, leadStates),
     db.collection('routing_policies').doc('default_v1').get(),
   ]);
 
@@ -300,7 +307,9 @@ async function _loadRoutingTickContext() {
     : { nicheMatch: 0.40, geographyMatch: 0.20, aumBandMatch: 0.20, capacityHeadroom: 0.10, fairness: 0.10 };
 
   return {
-    poolDocs: poolSnap.docs.map(d => ({ uid: d.id, data: d.data() || {} })),
+    poolDocs: shardResult.poolDocs,
+    stateShardIndex: shardResult.stateShardIndex,
+    shardedQueryUsed: shardResult.shardedQueryUsed,
     weights,
     activeCountCache: new Map(),
   };
@@ -340,7 +349,8 @@ async function processQueueItem(queueDoc, routingContext = null, prefetchedLeads
       return;
     }
 
-    const ctx = routingContext || await _loadRoutingTickContext();
+    const leadState = (lead.state || '').toUpperCase();
+    const ctx = routingContext || await _loadRoutingTickContext(leadState ? [leadState] : []);
 
     // ── Step B: runEligibility ──────────────────────────
     const eligibleAdvisors = await runEligibility(lead, ctx);
@@ -410,8 +420,9 @@ async function _getAdvisorActiveLeadCount(uid, activeCountCache) {
 // Filters hoisted advisor_pool docs in memory first (Gates 0–2),
 // then resolves active counts via memoized .count() aggregations (Gate 3).
 async function runEligibility(lead, routingContext = null) {
-  const ctx = routingContext || await _loadRoutingTickContext();
   const leadState = (lead.state || '').toUpperCase();
+  const ctx = routingContext || await _loadRoutingTickContext(leadState ? [leadState] : []);
+  const candidatePool = getCandidateAdvisorsForLead(ctx, leadState);
   const leadNiches = [lead.nicheId, lead.reNicheId]
     .filter(Boolean)
     .map(n => String(n).toLowerCase());
@@ -422,9 +433,9 @@ async function runEligibility(lead, routingContext = null) {
   ).map(v => String(v).toLowerCase());
   const leadAUM = parseAUM(lead.estimatedAUM);
 
-  // Fast in-memory pre-filter (Gates 0–2) before any count queries
+  // Fast in-memory pre-filter (Gates 0–2) on sharded candidates before any count queries
   const matchedAdvisors = [];
-  for (const { uid, data: ap } of ctx.poolDocs) {
+  for (const { uid, data: ap } of candidatePool) {
     const advisorVertical = (ap.vertical || 'financial_advisor').toLowerCase();
     if (!leadVerticals.includes(advisorVertical)) continue;
 
@@ -885,55 +896,38 @@ exports.sendDailyDigest = onSchedule('0 12 * * *', async (event) => {
   console.info(`[DigestCron] Found activity for ${uids.length} advisor(s)`);
 
   const now     = new Date();
+  const runId   = `digest_${now.toISOString().slice(0, 10)}_${Date.now()}`;
   const dateStr = now.toLocaleDateString('en-US', {
     weekday: 'long', month: 'long', day: 'numeric', year: 'numeric',
   });
 
-  let sent = 0, failed = 0;
+  const dispatchResult = await dispatchDigestBatches({
+    runId,
+    uids,
+    byAdvisor,
+    dateStr,
+    since,
+    db,
+    authAdmin: admin.auth(),
+    resendClient: resend,
+    env: process.env,
+    getGoogleAccessToken: async () => {
+      const tok = await admin.credential.applicationDefault().getAccessToken();
+      return tok?.access_token || '';
+    },
+  });
 
-  const poolRefs = uids.map(uid => db.collection('advisor_pool').doc(uid));
-  const poolSnaps = await getAllDocsByRefs(db, poolRefs, 200);
-  const poolByUid = new Map(poolSnaps.filter(s => s?.exists).map(s => [s.id, s.data() || {}]));
-
-  const DIGEST_BATCH = 10;
-  for (let i = 0; i < uids.length; i += DIGEST_BATCH) {
-    const chunk = uids.slice(i, i + DIGEST_BATCH);
-    const settled = await Promise.allSettled(chunk.map(async (uid) => {
-      const events = byAdvisor[uid];
-      const userRecord = await admin.auth().getUser(uid);
-      const email = userRecord.email;
-      if (!email) {
-        console.warn(`[DigestCron] No email for uid ${uid} — skip`);
-        return 'skipped';
-      }
-      const name     = userRecord.displayName || email.split('@')[0];
-      const poolData = poolByUid.get(uid) || {};
-      const digest   = buildDigestContent(name, dateStr, events, poolData);
-
-      await resend.emails.send({
-        from:    `${digest.brand.fromName} <hello@theaumengine.com>`,
-        to:      email,
-        subject: digest.subject,
-        text:    digest.text,
-        html:    digest.html,
-      });
-      console.info(`[DigestCron] ✅ Sent ${digest.brand.brandName} digest to ${email} (${digest.stats.outreachSent} sent, ${digest.stats.meetingsBooked} booked)`);
-      return 'sent';
-    }));
-
-    settled.forEach((res, idx) => {
-      if (res.status === 'fulfilled' && res.value === 'sent') sent++;
-      else if (res.status === 'rejected') {
-        failed++;
-        console.error(`[DigestCron] ❌ Failed for uid ${chunk[idx]}:`, res.reason?.message || res.reason);
-      }
-    });
-  }
+  const sent = dispatchResult.sent || 0;
+  const failed = dispatchResult.failed || 0;
 
   // Audit log
   await db.collection('routing_logs').add({
     event:         'daily_digest_sent',
-    agentId:       'sendDailyDigest_v2',
+    agentId:       'sendDailyDigest_v3',
+    runId,
+    fanoutMode:    dispatchResult.mode,
+    queuedBatches: dispatchResult.queuedBatches,
+    failedBatches: dispatchResult.failedBatches,
     advisorCount:  uids.length,
     sent,
     failed,
@@ -941,7 +935,36 @@ exports.sendDailyDigest = onSchedule('0 12 * * *', async (event) => {
     timestamp:     now.toISOString(),
   });
 
-  console.info(`[DigestCron] 🏁 Done — Sent: ${sent} | Failed: ${failed}`);
+  console.info(`[DigestCron] 🏁 Done — Mode: ${dispatchResult.mode} | Batches: ${dispatchResult.queuedBatches} | Sent: ${sent} | Failed: ${failed}`);
+});
+
+exports.processDailyDigestBatch = onRequest({ cors: false, rawBody: true }, async (req, res) => {
+  if (req.method !== 'POST') {
+    return res.status(405).json({ error: 'Method not allowed — use POST' });
+  }
+  const workerSecret = process.env.DIGEST_WORKER_SECRET;
+  if (!workerSecret || !String(workerSecret).trim()) {
+    return res.status(503).json({ error: 'DIGEST_WORKER_SECRET not configured yet in functions/.env' });
+  }
+  const sigHeader = req.get('x-digest-worker-signature') || '';
+  const rawPayload = req.rawBody ? req.rawBody.toString('utf8') : JSON.stringify(req.body || {});
+  if (!verifyDigestWorkerSignature(rawPayload, sigHeader, workerSecret)) {
+    return res.status(401).json({ error: 'Invalid digest worker signature' });
+  }
+  const resendKey = process.env.RESEND_API_KEY;
+  if (!resendKey) {
+    return res.status(503).json({ error: 'RESEND_API_KEY not configured' });
+  }
+  const { uids = [], dateStr, since, runId = 'manual' } = req.body || {};
+  const result = await processDigestBatch({
+    uids,
+    dateStr: dateStr || new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' }),
+    since,
+    db,
+    authAdmin: admin.auth(),
+    resendClient: new Resend(resendKey),
+  });
+  return res.status(200).json({ ok: true, runId, ...result });
 });
 
 
@@ -979,6 +1002,8 @@ exports.getLeadsByIds = onCall({ enforceAppCheck: false }, async (req) => {
     vertical,
   });
 });
+
+exports.searchMasterLeads = onCall({ enforceAppCheck: false }, (req) => _runCallableService(req, searchLeads));
 
 
 
@@ -1142,6 +1167,8 @@ exports.stripeWebhook = onRequest({ cors: false, rawBody: true }, async (req, re
       // Write provisional record to advisor_pool_pending
       // This is keyed by email (not UID) — auth.js matches on first login
       // and promotes to advisor_pool with real UID as the doc ID
+      const metaState = meta.geography ? String(meta.geography).trim().toUpperCase().slice(0, 2) : '';
+      const provisionalStates = /^[A-Z]{2}$/.test(metaState) ? [metaState] : [];
       await db.collection('advisor_pool_pending').doc(customerEmail.replace('@', '_at_')).set({
         email:              customerEmail,
         status:             'pending_gmail',
@@ -1152,6 +1179,8 @@ exports.stripeWebhook = onRequest({ cors: false, rawBody: true }, async (req, re
         vertical:           meta.vertical || 'financial_advisor',
         cohort:             'Cohort-2-2026',
         nicheIds:           metaNicheIds,
+        licensedStates:     provisionalStates,
+        serviceStates:      computeServiceStates(provisionalStates),
         activeLeadCap:      25,
         calendarCapacity:   8,
         eligibleForRouting: false,

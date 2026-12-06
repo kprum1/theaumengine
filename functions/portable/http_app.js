@@ -1,6 +1,7 @@
 'use strict';
 
 const handlers = require('../lib/service_handlers');
+const { verifyDigestWorkerSignature } = require('../lib/digest_dispatcher');
 
 const DEFAULT_ALLOW_ORIGINS = [
   'https://click-contacts.web.app',
@@ -35,7 +36,7 @@ function _mapServiceErrorStatus(err) {
   }
 }
 
-function createPortableApp({ repo, verifyBearerToken, env = process.env }) {
+function createPortableApp({ repo, verifyBearerToken, digestBatchHandler = null, env = process.env }) {
   async function handleRequest({ method = 'GET', path = '/', headers = {}, rawBody = '' }) {
     const cleanMethod = String(method).toUpperCase();
     const cleanPath   = String(path).split('?')[0].replace(/\/+$/, '') || '/';
@@ -92,6 +93,39 @@ function createPortableApp({ repo, verifyBearerToken, env = process.env }) {
       };
     }
 
+    // Internal HMAC-authenticated digest worker batch route (Cloud Tasks / AWS SQS consumer)
+    if (cleanMethod === 'POST' && cleanPath === '/v1/internal/digest-batch') {
+      const workerSecret = env.DIGEST_WORKER_SECRET;
+      if (!workerSecret || !String(workerSecret).trim()) {
+        return {
+          status: 503,
+          headers: { 'Content-Type': 'application/json', ...cors },
+          body: JSON.stringify({ error: 'DIGEST_WORKER_SECRET not configured yet' }),
+        };
+      }
+      const sig = lowerHeaders['x-digest-worker-signature'] || '';
+      if (!verifyDigestWorkerSignature(rawBody || JSON.stringify(parsedBody || {}), sig, workerSecret)) {
+        return {
+          status: 401,
+          headers: { 'Content-Type': 'application/json', ...cors },
+          body: JSON.stringify({ error: 'Invalid digest worker signature' }),
+        };
+      }
+      if (typeof digestBatchHandler !== 'function') {
+        return {
+          status: 501,
+          headers: { 'Content-Type': 'application/json', ...cors },
+          body: JSON.stringify({ error: 'Digest batch handler not configured in this runtime' }),
+        };
+      }
+      const out = await digestBatchHandler(parsedBody || {});
+      return {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', ...cors },
+        body: JSON.stringify({ ok: true, ...out }),
+      };
+    }
+
     // All /v1/* endpoints require verified JWT Bearer token
     let caller;
     try {
@@ -114,6 +148,8 @@ function createPortableApp({ repo, verifyBearerToken, env = process.env }) {
           advisorMode: parsedBody.advisorMode,
           vertical: parsedBody.vertical,
         });
+      } else if (cleanMethod === 'POST' && cleanPath === '/v1/leads/search') {
+        result = await handlers.searchLeads({ repo, caller, data: parsedBody });
       } else if (cleanMethod === 'POST' && cleanPath === '/v1/leads/enrich') {
         result = await handlers.enrichLead({ repo, caller, data: parsedBody });
       } else if ((cleanMethod === 'GET' || cleanMethod === 'POST') && cleanPath === '/v1/crm/status') {

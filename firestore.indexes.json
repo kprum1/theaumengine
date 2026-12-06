@@ -170,6 +170,14 @@
         { "fieldPath": "resolvedAt", "order": "ASCENDING" },
         { "fieldPath": "flaggedAt",  "order": "DESCENDING" }
       ]
+    },
+    {
+      "collectionGroup": "advisor_pool",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "eligibleForRouting", "order": "ASCENDING" },
+        { "fieldPath": "serviceStates",      "arrayConfig": "CONTAINS" }
+      ]
     }
   ],
   "fieldOverrides": []

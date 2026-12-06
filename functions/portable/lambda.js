@@ -1,7 +1,6 @@
 'use strict';
 
-const admin = require('firebase-admin');
-const { createFirestoreRepository } = require('../lib/firestore_repository');
+const { createPortableRuntime } = require('./repository_factory');
 const { createAuthVerifier } = require('./auth_verifier');
 const { createPortableApp } = require('./http_app');
 
@@ -9,11 +8,9 @@ let _app = null;
 
 function _getApp() {
   if (_app) return _app;
-  if (!admin.apps.length) admin.initializeApp();
-  const db = admin.firestore();
-  const repo = createFirestoreRepository(db);
-  const verifyBearerToken = createAuthVerifier({ firebaseAuth: admin.auth(), env: process.env });
-  _app = createPortableApp({ repo, verifyBearerToken, env: process.env });
+  const runtime = createPortableRuntime({ env: process.env });
+  const verifyBearerToken = createAuthVerifier({ firebaseAuth: runtime.firebaseAuth, env: process.env });
+  _app = createPortableApp({ repo: runtime.repo, verifyBearerToken, env: process.env });
   return _app;
 }
 

@@ -5,6 +5,7 @@ CREATE TABLE IF NOT EXISTS master_leads (
   idempotency_key     TEXT UNIQUE,
   first_name          TEXT,
   last_name           TEXT,
+  full_name           TEXT,
   email               TEXT,
   phone               TEXT,
   title               TEXT,
@@ -25,6 +26,7 @@ CREATE TABLE IF NOT EXISTS master_leads (
   niche_id            TEXT,
   re_niche_id         TEXT,
   deal_side           TEXT DEFAULT 'Listing',
+  status              TEXT DEFAULT 'New',
   enrichment_status   TEXT DEFAULT 'pending',
   enrichment_sources  TEXT[] DEFAULT ARRAY[]::TEXT[],
   ownership_status    TEXT DEFAULT 'unassigned',
@@ -52,6 +54,7 @@ CREATE TABLE IF NOT EXISTS advisor_pool (
   firm_name            TEXT,
   niche_ids            TEXT[] DEFAULT ARRAY[]::TEXT[],
   licensed_states      TEXT[] DEFAULT ARRAY[]::TEXT[],
+  service_states       TEXT[] DEFAULT ARRAY['ALL']::TEXT[],
   target_aum_bands     TEXT[] DEFAULT ARRAY[]::TEXT[],
   active_lead_cap      INTEGER DEFAULT 25,
   active_lead_count    INTEGER DEFAULT 0,
@@ -121,3 +124,18 @@ CREATE TABLE IF NOT EXISTS funnel_events (
 
 CREATE INDEX IF NOT EXISTS idx_funnel_events_ts ON funnel_events (ts);
 CREATE INDEX IF NOT EXISTS idx_funnel_events_uid ON funnel_events (advisor_uid, ts);
+
+CREATE INDEX IF NOT EXISTS idx_advisor_pool_service_states
+  ON advisor_pool USING GIN (service_states)
+  WHERE eligible_for_routing = TRUE;
+
+CREATE TABLE IF NOT EXISTS routing_logs (
+  id         BIGSERIAL PRIMARY KEY,
+  event      TEXT NOT NULL,
+  agent_id   TEXT,
+  owner_uid  TEXT,
+  payload    JSONB DEFAULT '{}'::jsonb,
+  ts         TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_routing_logs_ts ON routing_logs (ts DESC);

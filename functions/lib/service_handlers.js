@@ -262,6 +262,20 @@ async function exportAds({ repo, env, caller, data }) {
   };
 }
 
+async function searchLeads({ repo, caller, data }) {
+  const { query, vertical, limit } = data || {};
+  if (typeof query !== 'string' || query.trim().length < 2) {
+    throw _serviceError('invalid-argument', 'Search query must be at least 2 characters.');
+  }
+  return repo.searchMasterLeads({
+    callerUid: caller.uid,
+    callerEmail: caller.email,
+    query: query.trim(),
+    vertical,
+    limit,
+  });
+}
+
 async function handleClickContractsWebhook({ repo, env, rawBody, signatureHeader, body }) {
   const webhookSecret = env.CLICK_CONTRACTS_WEBHOOK_SECRET;
   if (!webhookSecret || !String(webhookSecret).trim()) {
@@ -314,5 +328,6 @@ module.exports = {
   generateAdCopy,
   getStreetView,
   exportAds,
+  searchLeads,
   handleClickContractsWebhook,
 };

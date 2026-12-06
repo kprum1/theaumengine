@@ -175,6 +175,188 @@ function createFirestoreRepository(db, { operatorAllowlist = DEFAULT_OPERATOR_AL
     return { leads: authorizedRequested.map(id => leadsMap[id]).filter(Boolean) };
   }
 
+  async function searchMasterLeads({ callerUid, callerEmail, query, vertical, limit = 50 }) {
+    const isOperator = isOperatorEmail(callerEmail);
+    const cleanQuery = typeof query === 'string' ? query.trim().slice(0, 100) : '';
+    const lq = cleanQuery.toLowerCase();
+    const qDigits = lq.replace(/\D/g, '');
+    const maxResults = Math.max(1, Math.min(50, Number(limit) || 50));
+    const requestedVertical = typeof vertical === 'string' ? vertical.trim().toLowerCase() : '';
+    const scope = isOperator ? 'operator' : 'assigned';
+
+    if (lq.length < 2) {
+      return { leads: [], assignments: [], count: 0, totalScanned: 0, truncated: false, scope, backend: 'firestore' };
+    }
+
+    const matchesVertical = (lead) => {
+      if (!requestedVertical || requestedVertical === 'all') return true;
+      const v = String(lead.vertical || '').toLowerCase();
+      const vs = Array.isArray(lead.verticals) ? lead.verticals.map(x => String(x || '').toLowerCase()) : [];
+      if (v === requestedVertical || vs.includes(requestedVertical)) return true;
+      if (requestedVertical === 'real_estate' && (lead.propertyAddress || lead.homeValue || lead.reNicheId)) return true;
+      return false;
+    };
+
+    const matchesQuery = (lead) => {
+      const fields = [
+        lead.firstName,
+        lead.lastName,
+        lead.fullName,
+        lead.email,
+        lead.phone,
+        lead.propertyAddress,
+        lead.address,
+        lead.city,
+        lead.state,
+        lead.zip,
+        lead.company,
+        lead.firmName,
+        lead.coOwner,
+        lead.coOwnerName,
+        lead.niche,
+        lead.nicheId,
+        lead.reNicheId,
+        lead.propertyPid,
+      ];
+      for (const val of fields) {
+        if (val && String(val).toLowerCase().includes(lq)) return true;
+      }
+      if (qDigits.length >= 4 && lead.phone) {
+        const pDigits = String(lead.phone).replace(/\D/g, '');
+        if (pDigits.includes(qDigits)) return true;
+      }
+      return false;
+    };
+
+    const scoreLead = (a, b) => {
+      const rankA = (a.email && a.phone ? 4 : (a.email || a.phone ? 2 : 0)) + (a.enrichmentStatus === 'enriched' ? 1 : 0);
+      const rankB = (b.email && b.phone ? 4 : (b.email || b.phone ? 2 : 0)) + (b.enrichmentStatus === 'enriched' ? 1 : 0);
+      if (rankB !== rankA) return rankB - rankA;
+      const pDiff = Number(b.priorityScore || b.fitScore || 0) - Number(a.priorityScore || a.fitScore || 0);
+      if (pDiff !== 0) return pDiff;
+      return Number(b.homeValue || 0) - Number(a.homeValue || 0);
+    };
+
+    if (!isOperator) {
+      const assignSnap = await db.collection('lead_assignments')
+        .where('ownerUid', '==', callerUid)
+        .where('ownershipStatus', 'in', ['active', 'pending'])
+        .limit(1000)
+        .get();
+
+      if (assignSnap.empty) {
+        return { leads: [], assignments: [], count: 0, totalScanned: 0, truncated: false, scope, backend: 'firestore' };
+      }
+
+      const assignmentsByLeadId = new Map();
+      const leadIds = [];
+      for (const d of assignSnap.docs) {
+        const a = { assignmentId: d.id, ...d.data() };
+        if (a.masterLeadId && !assignmentsByLeadId.has(a.masterLeadId)) {
+          assignmentsByLeadId.set(a.masterLeadId, a);
+          leadIds.push(a.masterLeadId);
+        }
+      }
+
+      const allLeads = await fetchMasterLeadsMap(db, leadIds, 200);
+      const matchedLeads = Object.values(allLeads)
+        .filter(l => matchesVertical(l) && matchesQuery(l))
+        .sort(scoreLead)
+        .slice(0, maxResults);
+
+      return {
+        leads: matchedLeads,
+        assignments: matchedLeads.map(l => assignmentsByLeadId.get(l.id)).filter(Boolean),
+        count: matchedLeads.length,
+        totalScanned: leadIds.length,
+        truncated: false,
+        scope,
+        backend: 'firestore',
+      };
+    }
+
+    const SEARCH_SELECT_FIELDS = [
+      'firstName', 'lastName', 'fullName', 'email', 'phone',
+      'propertyAddress', 'address', 'city', 'state', 'zip',
+      'company', 'firmName', 'coOwner', 'coOwnerName',
+      'niche', 'nicheId', 'reNicheId', 'dealSide', 'propertyPid',
+      'homeValue', 'estimatedAUM', 'assets', 'vertical', 'verticals',
+      'priorityScore', 'fitScore', 'timingScore', 'status', 'enrichmentStatus',
+      'lat', 'lng', 'coordsApproximate', 'title', 'source',
+    ];
+
+    const PAGE_SIZE = 1000;
+    const MAX_SCAN = 12000;
+    let totalScanned = 0;
+    let lastDoc = null;
+    let exhausted = false;
+    const collected = [];
+
+    while (totalScanned < MAX_SCAN) {
+      let baseQuery = db.collection('master_leads');
+      if (requestedVertical === 'real_estate') {
+        baseQuery = baseQuery.where('vertical', '==', 'real_estate');
+      }
+      if (typeof baseQuery.select === 'function') {
+        baseQuery = baseQuery.select(...SEARCH_SELECT_FIELDS);
+      }
+      let pagedQuery = baseQuery.limit(PAGE_SIZE);
+      if (lastDoc && typeof pagedQuery.startAfter === 'function') {
+        pagedQuery = pagedQuery.startAfter(lastDoc);
+      }
+
+      const snap = await pagedQuery.get();
+      const docs = snap?.docs || [];
+      if (!docs.length) {
+        exhausted = true;
+        break;
+      }
+      totalScanned += docs.length;
+      lastDoc = docs[docs.length - 1];
+
+      for (const d of docs) {
+        const data = { id: d.id, ...(typeof d.data === 'function' ? d.data() : d) };
+        if (!data.firstName && !data.fullName && !data.company && !data.firmName) continue;
+        if (matchesVertical(data) && matchesQuery(data)) {
+          collected.push(data);
+        }
+      }
+
+      if (docs.length < PAGE_SIZE || typeof baseQuery.startAfter !== 'function') {
+        exhausted = true;
+        break;
+      }
+      if (collected.length >= maxResults * 4) break;
+    }
+
+    const topLeads = collected.sort(scoreLead).slice(0, maxResults);
+    const topAssignments = topLeads.map(data => ({
+      assignmentId: data.id,
+      masterLeadId: data.id,
+      ownerUid: callerUid,
+      ownershipStatus: 'active',
+      status: data.status || 'New',
+      priorityScore: data.priorityScore || data.fitScore || 75,
+      ...(data.vertical ? { vertical: data.vertical } : {}),
+      ...(data.verticals ? { verticals: data.verticals } : {}),
+      ...(data.reNicheId ? { reNicheId: data.reNicheId } : {}),
+      ...(data.dealSide ? { dealSide: data.dealSide } : {}),
+      ...(data.coOwner ? { coOwner: data.coOwner } : {}),
+      ...(data.propertyPid ? { propertyPid: data.propertyPid } : {}),
+    }));
+
+    return {
+      leads: topLeads,
+      assignments: topAssignments,
+      count: topLeads.length,
+      totalScanned,
+      truncated: !exhausted && collected.length >= maxResults * 4,
+      scope,
+      operatorView: true,
+      backend: 'firestore',
+    };
+  }
+
   async function getMasterLead(masterLeadId) {
     const snap = await db.collection('master_leads').doc(masterLeadId).get();
     return snap.exists ? { id: snap.id, ...snap.data() } : null;
@@ -245,6 +427,7 @@ function createFirestoreRepository(db, { operatorAllowlist = DEFAULT_OPERATOR_AL
     isOperatorEmail,
     verifyCallerLeadAccess,
     getLeadsForCaller,
+    searchMasterLeads,
     getMasterLead,
     patchMasterLead,
     loadUserCrmSecrets,
