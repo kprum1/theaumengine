@@ -30,6 +30,12 @@ const {
   normalizeLeadPayload,
   sanitizeCrmDocSummary,
 } = require('./crm');
+const {
+  extractDealFromNotesWithGemini,
+  generateLocalAdCopyWithGemini,
+  fetchStreetViewPreview,
+  formatGoogleAdsDataManagerPayload,
+} = require('./google_stack');
 
 admin.initializeApp();
 const db = admin.firestore();
@@ -92,6 +98,9 @@ async function buildMasterLeadDoc({ lead, idempotencyKey, sanitized, source, now
     ...(lead.homeValue ? { homeValue: Number(lead.homeValue) || null } : {}),
     ...(lead.coOwner ? { coOwner: String(lead.coOwner).trim() } : {}),
     ...(lead.propertyPid ? { propertyPid: String(lead.propertyPid).trim() } : {}),
+    ...(Number.isFinite(Number(lead.lat)) && Number.isFinite(Number(lead.lng)) && (Number(lead.lat) !== 0 || Number(lead.lng) !== 0)
+      ? { lat: Number(lead.lat), lng: Number(lead.lng) }
+      : {}),
     estimatedAUM: lead.estimatedAUM || null,
     niche:        (lead.niche || '').trim(),
     nicheId:      (lead.nicheId || '').trim(),
@@ -1628,5 +1637,102 @@ exports.syncLeadToCRM = onCall({ enforceAppCheck: false }, async (req) => {
   } catch (err) {
     throw new functions.https.HttpsError('failed-precondition', err.message || 'CRM sync failed.');
   }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// AGENT 14: Google Stack Helpers (Gemini Extraction, Street View, Ads Loop)
+// ═══════════════════════════════════════════════════════════════════════════
+async function _verifyCallerLeadAccess(callerUid, callerEmail, masterLeadId) {
+  if (!masterLeadId || typeof masterLeadId !== 'string') return;
+  if (OPERATOR_ALLOWLIST.includes((callerEmail || '').toLowerCase())) return;
+  const assignSnap = await db.collection('lead_assignments')
+    .where('ownerUid', '==', callerUid)
+    .where('masterLeadId', '==', masterLeadId)
+    .limit(1)
+    .get();
+  if (assignSnap.empty) {
+    throw new functions.https.HttpsError('permission-denied', 'Not authorized for this contact.');
+  }
+}
+
+exports.extractDealFromNotes = onCall({ enforceAppCheck: false }, async (req) => {
+  if (!req.auth) {
+    throw new functions.https.HttpsError('unauthenticated', 'Authentication required.');
+  }
+  const { notes, prospect = {}, masterLeadId = null } = req.data || {};
+  await _verifyCallerLeadAccess(req.auth.uid, req.auth.token.email, masterLeadId);
+
+  try {
+    const extracted = await extractDealFromNotesWithGemini({
+      notes,
+      prospect,
+      apiKey: process.env.GEMINI_API_KEY,
+    });
+    return { ok: true, extracted };
+  } catch (err) {
+    throw new functions.https.HttpsError('failed-precondition', err.message || 'Gemini deal extraction failed.');
+  }
+});
+
+exports.generateLocalAdCopy = onCall({ enforceAppCheck: false }, async (req) => {
+  if (!req.auth) {
+    throw new functions.https.HttpsError('unauthenticated', 'Authentication required.');
+  }
+  const { targetCity, targetState, nicheName, avgDealValue, conversionNote } = req.data || {};
+  try {
+    const adCopy = await generateLocalAdCopyWithGemini({
+      targetCity,
+      targetState,
+      nicheName,
+      avgDealValue,
+      conversionNote,
+      apiKey: process.env.GEMINI_API_KEY,
+    });
+    return { ok: true, adCopy };
+  } catch (err) {
+    throw new functions.https.HttpsError('failed-precondition', err.message || 'Gemini ad copy generation failed.');
+  }
+});
+
+exports.getPropertyStreetView = onCall({ enforceAppCheck: false }, async (req) => {
+  if (!req.auth) {
+    throw new functions.https.HttpsError('unauthenticated', 'Authentication required.');
+  }
+  const { lat, lng, address, masterLeadId = null, size } = req.data || {};
+  await _verifyCallerLeadAccess(req.auth.uid, req.auth.token.email, masterLeadId);
+
+  try {
+    return await fetchStreetViewPreview({
+      lat,
+      lng,
+      address,
+      size,
+      apiKey: process.env.GOOGLE_MAPS_API_KEY,
+    });
+  } catch (err) {
+    throw new functions.https.HttpsError('failed-precondition', err.message || 'Street View lookup failed.');
+  }
+});
+
+exports.exportAdsConversions = onCall({ enforceAppCheck: false }, async (req) => {
+  if (!req.auth) {
+    throw new functions.https.HttpsError('unauthenticated', 'Authentication required.');
+  }
+  const { handoffs, customerId, conversionActionMap } = req.data || {};
+  let rows = Array.isArray(handoffs) ? handoffs : null;
+  if (!rows) {
+    const caSnap = await db.collection('users').doc(req.auth.uid).collection('data').doc('clickAnalytics').get();
+    rows = caSnap.exists ? (caSnap.data()?.handoffs || []) : [];
+  }
+  const formatted = formatGoogleAdsDataManagerPayload({
+    handoffs: rows,
+    customerId: customerId || process.env.GOOGLE_ADS_CUSTOMER_ID || '',
+    conversionActionMap: conversionActionMap || {},
+  });
+  return {
+    ok: true,
+    apiUploadConfigured: Boolean(process.env.GOOGLE_ADS_DEVELOPER_TOKEN && process.env.GOOGLE_ADS_REFRESH_TOKEN),
+    ...formatted,
+  };
 });
 

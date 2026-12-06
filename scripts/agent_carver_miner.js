@@ -33,6 +33,7 @@
 const admin = require('firebase-admin');
 const https = require('https');
 const path  = require('path');
+const { extractArcgisLatLng } = require('./lib/gis_geo');
 
 const KEY = path.join(__dirname, 'serviceAccountKey.json');
 admin.initializeApp({ credential: admin.credential.cert(require(KEY)) });
@@ -64,7 +65,7 @@ const PAGE_SIZE = 1000;
 
 // ── Skip patterns — non-individual owners ─────────────────────────────────────
 const SKIP_PATTERNS = [
-  /\bTRUST(EE)?\b/i, /\bLLC\b/i, /\bINC\b/i, /\bCORP\b/i,
+  /\bTRUST(EE)?\b/i, /\bTR\b/i,     /\bLLC\b/i, /\bINC\b/i, /\bCORP\b/i,
   /\bESTATE\b/i,    /\bFOUNDATION\b/i, /\bCHURCH\b/i,
   /\bCITY OF\b/i,   /\bCOUNTY\b/i,    /\bTOWNSHIP\b/i,
   /\bREVOC\b/i,     /\bIRREV\b/i,     /\bFAMILY LTD\b/i,
@@ -142,7 +143,8 @@ async function fetchParcelsForCity(cityPattern) {
     const params = new URLSearchParams({
       where,
       outFields,
-      returnGeometry:    'false',
+      returnGeometry:    'true',
+      outSR:             '4326',
       resultOffset:      offset,
       resultRecordCount: PAGE_SIZE,
       f:                 'json',
@@ -156,7 +158,8 @@ async function fetchParcelsForCity(cityPattern) {
       const params2 = new URLSearchParams({
         where,
         outFields:         'PID,TAXPAYER_ADDRESS,TAXPAYER_CITY,CityTwp,Val_2026,Property_Class',
-        returnGeometry:    'false',
+        returnGeometry:    'true',
+        outSR:             '4326',
         resultOffset:      offset,
         resultRecordCount: PAGE_SIZE,
         f:                 'json',
@@ -165,11 +168,11 @@ async function fetchParcelsForCity(cityPattern) {
       const resp2 = await httpGet(url2);
       if (resp2.error) throw new Error(`API error for ${cityPattern}: ${JSON.stringify(resp2.error)}`);
       const features2 = resp2.features || [];
-      records.push(...features2.map(f => f.attributes));
+      records.push(...features2.map(f => ({ ...f.attributes, _geometry: f.geometry || null })));
       if (!resp2.exceededTransferLimit || features2.length < PAGE_SIZE) break;
     } else {
       const features = resp.features || [];
-      records.push(...features.map(f => f.attributes));
+      records.push(...features.map(f => ({ ...f.attributes, _geometry: f.geometry || null })));
       if (!resp.exceededTransferLimit || features.length < PAGE_SIZE) break;
     }
     offset += PAGE_SIZE;
@@ -217,6 +220,7 @@ function buildLead(record) {
   }
 
   const homeValue = record.Val_2026 || 0;
+  const coords    = extractArcgisLatLng(record._geometry);
   const fitScore  = homeValue >= 5000000 ? 95
     : homeValue >= 3000000 ? 88
     : homeValue >= 2000000 ? 82
@@ -237,6 +241,7 @@ function buildLead(record) {
     state: state || 'MN',
     location: `${city}, MN`,
     zip,
+    ...(coords ? { lat: coords.lat, lng: coords.lng } : {}),
 
     propertyAddress: addrTc,
     propertyPid:     record.PID || '',

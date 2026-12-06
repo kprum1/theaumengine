@@ -51,6 +51,7 @@
 const admin  = require('firebase-admin');
 const https  = require('https');
 const path   = require('path');
+const { extractArcgisLatLng } = require('./lib/gis_geo');
 
 const KEY = path.join(__dirname, 'serviceAccountKey.json');
 admin.initializeApp({ credential: admin.credential.cert(require(KEY)) });
@@ -92,7 +93,7 @@ const OUT_FIELDS = [
 
 // ── Skip patterns — non-individual owners ─────────────────────────────────────
 const SKIP_PATTERNS = [
-  /\bTRUST(EE)?\b/i, /\bLLC\b/i, /\bINC\b/i, /\bCORP\b/i,
+  /\bTRUST(EE)?\b/i, /\bTR\b/i,     /\bLLC\b/i, /\bINC\b/i, /\bCORP\b/i,
   /\bESTATE\b/i,    /\bFOUNDATION\b/i, /\bCHURCH\b/i, /\bSCHOOL\b/i,
   /\bCITY OF\b/i,   /\bCOUNTY OF\b/i,  /\bSTATE OF\b/i,
   /\bREVOC\b/i,     /\bIRREV\b/i,      /\bFAMILY LTD\b/i,
@@ -171,7 +172,8 @@ async function fetchParcelsForCity(city) {
     const params = new URLSearchParams({
       where,
       outFields:          OUT_FIELDS,
-      returnGeometry:     'false',
+      returnGeometry:     'true',
+      outSR:              '4326',
       resultOffset:       offset,
       resultRecordCount:  PAGE_SIZE,
       f:                  'json',
@@ -185,7 +187,7 @@ async function fetchParcelsForCity(city) {
     }
 
     const features = resp.features || [];
-    records.push(...features.map(f => f.attributes));
+    records.push(...features.map(f => ({ ...f.attributes, _geometry: f.geometry || null })));
 
     if (!resp.exceededTransferLimit || features.length < PAGE_SIZE) break;
     offset += PAGE_SIZE;
@@ -242,6 +244,7 @@ function buildLead(record) {
 
   const homeValue  = record.MKT_VAL_TOT || 0;
   const salePrice  = record.SALE_PRICE  || 0;
+  const coords     = extractArcgisLatLng(record._geometry);
 
   // AUM scoring signals
   const fitScore = homeValue >= 5000000 ? 95
@@ -264,6 +267,7 @@ function buildLead(record) {
     state:       'MN',
     location:    `${city2}, MN`,
     zip:         (record.ZIP_CD || '').trim(),
+    ...(coords ? { lat: coords.lat, lng: coords.lng } : {}),
 
     // Property
     propertyAddress,

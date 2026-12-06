@@ -48,6 +48,7 @@
 const https = require('https');
 const fs    = require('fs');
 const path  = require('path');
+const { extractArcgisLatLng } = require('./lib/gis_geo');
 
 // ── CLI args ─────────────────────────────────────────────────
 const args      = process.argv.slice(2);
@@ -171,7 +172,8 @@ function fetchGis(params) {
     const qs = new URLSearchParams({
       f:              'json',
       outFields:      FIELDS,
-      returnGeometry: 'false',
+      returnGeometry: 'true',
+      outSR:          '4326',
       ...params,
     }).toString();
 
@@ -243,6 +245,7 @@ async function queryCity(cityName, leads, seen) {
 
       const mktVal = rec.MKT_VAL_TOT || 0;
       if (mktVal < MIN_VALUE) continue;
+      const coords = extractArcgisLatLng(feat.geometry);
 
       // Parse name — skip LLCs and invalid names
       const name = parseName(rec.OWNER_NM);
@@ -301,6 +304,7 @@ async function queryCity(cityName, leads, seen) {
         city,
         state:        'MN',
         zip,
+        ...(coords ? { lat: coords.lat, lng: coords.lng } : {}),
         niche,
         nicheId,
         vertical:     'real_estate',
