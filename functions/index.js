@@ -25,25 +25,27 @@ const stripe     = require('stripe');  // Stripe SDK
 const { inferVerticalMeta, enrichLeadRecord } = require('./enrichment');
 const { buildDigestContent } = require('./digest');
 const {
-  CRM_DISPATCH,
-  assertSafeHttpsUrl,
-  normalizeLeadPayload,
-  sanitizeCrmDocSummary,
-} = require('./crm');
+  saveCrmConfig,
+  getCrmStatus,
+  syncLead,
+  enrichLead,
+  extractDeal,
+  generateAdCopy,
+  getStreetView,
+  exportAds,
+  handleClickContractsWebhook,
+} = require('./lib/service_handlers');
 const {
-  extractDealFromNotesWithGemini,
-  generateLocalAdCopyWithGemini,
-  fetchStreetViewPreview,
-  formatGoogleAdsDataManagerPayload,
-} = require('./google_stack');
-const {
-  verifyClickContractsSignature,
-  normalizeClickContractsWebhookPayload,
-  applyClickContractsStageUpdate,
-} = require('./click_contracts');
+  DEFAULT_OPERATOR_ALLOWLIST,
+  getAllDocsByRefs,
+  fetchMasterLeadsMap,
+  countQuery,
+  createFirestoreRepository,
+} = require('./lib/firestore_repository');
 
 admin.initializeApp();
 const db = admin.firestore();
+const repo = createFirestoreRepository(db, { operatorAllowlist: DEFAULT_OPERATOR_ALLOWLIST });
 
 // ── Shared helpers ──────────────────────────────────────────
 const normalize = {
@@ -237,32 +239,75 @@ exports.onLeadIngested = onRequest({ cors: true }, async (req, res) => {
   }
 });
 
+const ROUTING_BATCH_LIMIT = 100;
+const STALE_LOCK_SCAN_LIMIT = 25;
+
 // ============================================================
 // AGENT 2: processRoutingQueue — runs every 5 minutes
-// Picks up to 10 pending queue items and runs the full
-// ownership → eligibility → scoring → assignment pipeline.
+// Loads advisor_pool + policy once per tick, caches per-UID counts,
+// and processes up to 100 pending items + stale-lock recoveries.
 // ============================================================
 exports.processRoutingQueue = onSchedule('every 5 minutes', async (event) => {
-    console.info('[RoutingQueue] Tick — scanning pending items…');
+    console.info('[RoutingQueue] Tick — scanning pending & stale items…');
+    const now = new Date().toISOString();
 
-    const snap = await db.collection('routing_queue')
-      .where('status', '==', 'pending')
-      .orderBy('createdAt')
-      .limit(10)
-      .get();
+    const [pendingSnap, processingSnap] = await Promise.all([
+      db.collection('routing_queue')
+        .where('status', '==', 'pending')
+        .orderBy('createdAt')
+        .limit(ROUTING_BATCH_LIMIT)
+        .get(),
+      db.collection('routing_queue')
+        .where('status', '==', 'processing')
+        .orderBy('createdAt')
+        .limit(STALE_LOCK_SCAN_LIMIT)
+        .get()
+        .catch(() => ({ docs: [] })),
+    ]);
 
-    if (snap.empty) {
+    const staleDocs = (processingSnap.docs || []).filter(d => {
+      const data = d.data() || {};
+      return data.lockedUntil && data.lockedUntil < now && (Number(data.attempts) || 0) < 5;
+    });
+
+    const queueDocs = [...pendingSnap.docs, ...staleDocs].slice(0, ROUTING_BATCH_LIMIT);
+    if (!queueDocs.length) {
       console.info('[RoutingQueue] No pending items.');
       return;
     }
 
-    for (const queueDoc of snap.docs) {
-      await processQueueItem(queueDoc);
+    const [routingContext, prefetchedLeadsMap] = await Promise.all([
+      _loadRoutingTickContext(),
+      fetchMasterLeadsMap(db, queueDocs.map(d => d.data()?.masterLeadId), 200),
+    ]);
+
+    for (const queueDoc of queueDocs) {
+      await processQueueItem(queueDoc, routingContext, prefetchedLeadsMap);
     }
   });
 
+async function _loadRoutingTickContext() {
+  const [poolSnap, policySnap] = await Promise.all([
+    db.collection('advisor_pool')
+      .where('eligibleForRouting', '==', true)
+      .select('vertical', 'verticals', 'nicheIds', 'licensedStates', 'activeLeadCap', 'capPolicy', 'targetAUMBands', 'firmName', 'activeLeadCount')
+      .get(),
+    db.collection('routing_policies').doc('default_v1').get(),
+  ]);
+
+  const weights = policySnap.exists
+    ? policySnap.data().weights
+    : { nicheMatch: 0.40, geographyMatch: 0.20, aumBandMatch: 0.20, capacityHeadroom: 0.10, fairness: 0.10 };
+
+  return {
+    poolDocs: poolSnap.docs.map(d => ({ uid: d.id, data: d.data() || {} })),
+    weights,
+    activeCountCache: new Map(),
+  };
+}
+
 // ── Sub-pipeline for a single queue item ───────────────────
-async function processQueueItem(queueDoc) {
+async function processQueueItem(queueDoc, routingContext = null, prefetchedLeadsMap = null) {
   const q    = queueDoc.data();
   const qRef = queueDoc.ref;
 
@@ -275,12 +320,12 @@ async function processQueueItem(queueDoc) {
   });
 
   try {
-    const leadSnap = await db.collection('master_leads').doc(q.masterLeadId).get();
-    if (!leadSnap.exists) {
+    const lead = prefetchedLeadsMap?.[q.masterLeadId]
+      || await repo.getMasterLead(q.masterLeadId);
+    if (!lead) {
       await qRef.update({ status: 'failed', updatedAt: new Date().toISOString() });
       return;
     }
-    const lead = leadSnap.data();
 
     // ── Step A: checkOwnership ──────────────────────────
     const ownership = await checkOwnership(lead, q.masterLeadId);
@@ -295,8 +340,10 @@ async function processQueueItem(queueDoc) {
       return;
     }
 
+    const ctx = routingContext || await _loadRoutingTickContext();
+
     // ── Step B: runEligibility ──────────────────────────
-    const eligibleAdvisors = await runEligibility(lead);
+    const eligibleAdvisors = await runEligibility(lead, ctx);
     if (!eligibleAdvisors.length) {
       await qRef.update({ status: 'failed', updatedAt: new Date().toISOString() });
       await log('eligibility_empty', {
@@ -308,11 +355,11 @@ async function processQueueItem(queueDoc) {
     }
 
     // ── Step C: runScoring ──────────────────────────────
-    const scored = await runScoring(lead, eligibleAdvisors);
+    const scored = await runScoring(lead, eligibleAdvisors, ctx.weights);
     const winner = scored[0]; // Highest score wins
 
     // ── Step D: finalizeAssignment ──────────────────────
-    await finalizeAssignment(lead, q.masterLeadId, winner, qRef);
+    await finalizeAssignment(lead, q.masterLeadId, winner, qRef, ctx);
 
   } catch(e) {
     console.error('[processQueueItem] Error:', e);
@@ -338,16 +385,32 @@ async function checkOwnership(lead, masterLeadId) {
   return { alreadyOwned: false };
 }
 
-// ── runEligibility ──────────────────────────────────────────
-// Reads from advisor_pool (flat collection, fully indexed — no
-// collectionGroup query needed). Filters on: eligibility flag,
-// niche match, licensed state, and combined lead cap.
-async function runEligibility(lead) {
-  const poolSnap = await db.collection('advisor_pool')
-    .where('eligibleForRouting', '==', true)
-    .get();
+async function _getAdvisorActiveLeadCount(uid, activeCountCache) {
+  if (activeCountCache && activeCountCache.has(uid)) {
+    return activeCountCache.get(uid);
+  }
+  const [legacyCount, alCount] = await Promise.all([
+    countQuery(
+      db.collection('lead_assignments')
+        .where('ownerUid', '==', uid)
+        .where('ownershipStatus', '==', 'active')
+    ),
+    countQuery(
+      db.collection('al_assignments')
+        .where('advisorUid', '==', uid)
+        .where('status', 'in', ['New', 'active', 'Contacted', 'In Progress'])
+    ),
+  ]);
+  const totalActive = legacyCount + alCount;
+  if (activeCountCache) activeCountCache.set(uid, totalActive);
+  return totalActive;
+}
 
-  const eligible = [];
+// ── runEligibility ──────────────────────────────────────────
+// Filters hoisted advisor_pool docs in memory first (Gates 0–2),
+// then resolves active counts via memoized .count() aggregations (Gate 3).
+async function runEligibility(lead, routingContext = null) {
+  const ctx = routingContext || await _loadRoutingTickContext();
   const leadState = (lead.state || '').toUpperCase();
   const leadNiches = [lead.nicheId, lead.reNicheId]
     .filter(Boolean)
@@ -357,17 +420,14 @@ async function runEligibility(lead) {
       ? lead.verticals
       : [lead.vertical || 'financial_advisor']
   ).map(v => String(v).toLowerCase());
-  const leadAUM   = parseAUM(lead.estimatedAUM);
+  const leadAUM = parseAUM(lead.estimatedAUM);
 
-  for (const doc of poolSnap.docs) {
-    const ap  = doc.data();
-    const uid = doc.id; // advisor_pool/{uid}
-
-    // Gate 0: Vertical match — existing FA advisors without vertical default to 'financial_advisor'
+  // Fast in-memory pre-filter (Gates 0–2) before any count queries
+  const matchedAdvisors = [];
+  for (const { uid, data: ap } of ctx.poolDocs) {
     const advisorVertical = (ap.vertical || 'financial_advisor').toLowerCase();
     if (!leadVerticals.includes(advisorVertical)) continue;
 
-    // Gate 1: Niche match — advisor must serve at least one of lead's niches (or 'all')
     const nicheIds = (ap.nicheIds || []).map(n => n.toLowerCase());
     if (
       leadNiches.length > 0 &&
@@ -376,50 +436,46 @@ async function runEligibility(lead) {
       !leadNiches.some(ln => nicheIds.includes(ln))
     ) continue;
 
-    // Gate 2: Licensed state match (skip gate if licensedStates not set)
     const licensedStates = ap.licensedStates || [];
     if (licensedStates.length > 0 && !licensedStates.includes(leadState)) continue;
 
-    // Gate 3: Combined lead cap — count BOTH lead_assignments + al_assignments
-    const cap       = ap.activeLeadCap || 25;
-    const capPolicy = (ap.capPolicy || 'hard').toLowerCase(); // 'hard' | 'soft'
-    const [legacySnap, alSnap] = await Promise.all([
-      db.collection('lead_assignments')
-        .where('ownerUid', '==', uid)
-        .where('ownershipStatus', '==', 'active')
-        .get(),
-      db.collection('al_assignments')
-        .where('advisorUid', '==', uid)
-        .where('status', 'in', ['New', 'active', 'Contacted', 'In Progress'])
-        .get(),
-    ]);
-    const totalActive = legacySnap.size + alSnap.size;
+    matchedAdvisors.push({ uid, ap });
+  }
 
-    // Hard cap: strict block at >= cap
-    // Soft cap: allow exactly 1 overflow (totalActive === cap is OK; cap+1 is blocked)
-    const effectiveCap = capPolicy === 'soft' ? cap + 1 : cap;
-    if (totalActive >= effectiveCap) {
-      console.info(`[Eligibility] ${uid} at cap (${totalActive}/${cap}, policy:${capPolicy}) — skipping`);
-      continue;
+  // Resolve counts in bounded batches for matching advisors
+  const eligible = [];
+  const COUNT_BATCH = 25;
+  for (let i = 0; i < matchedAdvisors.length; i += COUNT_BATCH) {
+    const slice = matchedAdvisors.slice(i, i + COUNT_BATCH);
+    const counts = await Promise.all(
+      slice.map(({ uid }) => _getAdvisorActiveLeadCount(uid, ctx.activeCountCache))
+    );
+    for (let j = 0; j < slice.length; j++) {
+      const { uid, ap } = slice[j];
+      const totalActive = counts[j];
+      const cap = ap.activeLeadCap || 25;
+      const capPolicy = (ap.capPolicy || 'hard').toLowerCase();
+      const effectiveCap = capPolicy === 'soft' ? cap + 1 : cap;
+      if (totalActive >= effectiveCap) {
+        console.info(`[Eligibility] ${uid} at cap (${totalActive}/${cap}, policy:${capPolicy}) — skipping`);
+        continue;
+      }
+
+      if (capPolicy === 'soft' && totalActive >= cap) {
+        console.warn(`[Eligibility] ${uid} entering soft-cap overflow slot (${totalActive}/${cap}) — routing allowed with warning`);
+        await log('cap_overflow_warning', {
+          ownerUid: uid,
+          firmName: ap.firmName || uid,
+          totalActive, cap,
+          capPolicy: 'soft',
+          agentId: 'runEligibility_v1',
+          detail: `Soft-cap overflow: ${totalActive}/${cap} — routing 1 extra lead`,
+        });
+      }
+
+      const bandOK = checkAUMBand(leadAUM, ap.targetAUMBands || []);
+      eligible.push({ uid, profile: ap, activeCount: totalActive, bandOK });
     }
-
-    // Log a warning when routing into a soft-cap overflow slot
-    if (capPolicy === 'soft' && totalActive >= cap) {
-      console.warn(`[Eligibility] ${uid} entering soft-cap overflow slot (${totalActive}/${cap}) — routing allowed with warning`);
-      await log('cap_overflow_warning', {
-        ownerUid:    uid,
-        firmName:    ap.firmName || uid,
-        totalActive, cap,
-        capPolicy:   'soft',
-        agentId:     'runEligibility_v1',
-        detail:      `Soft-cap overflow: ${totalActive}/${cap} — routing 1 extra lead`,
-      });
-    }
-
-    // Gate 4: AUM band match (soft)
-    const bandOK = checkAUMBand(leadAUM, ap.targetAUMBands || []);
-
-    eligible.push({ uid, profile: ap, activeCount: totalActive, bandOK });
   }
 
   return eligible;
@@ -427,13 +483,15 @@ async function runEligibility(lead) {
 
 // ── runScoring ──────────────────────────────────────────────
 // Applies the weighted routing policy to score each eligible advisor.
-// Weights come from routing_policies/default_v1.
-async function runScoring(lead, advisors) {
-  // Load routing policy
-  const policySnap = await db.collection('routing_policies').doc('default_v1').get();
-  const weights    = policySnap.exists
-    ? policySnap.data().weights
-    : { nicheMatch: 0.40, geographyMatch: 0.20, aumBandMatch: 0.20, capacityHeadroom: 0.10, fairness: 0.10 };
+// Weights come from routing_policies/default_v1 (hoisted per tick).
+async function runScoring(lead, advisors, preloadedWeights = null) {
+  let weights = preloadedWeights;
+  if (!weights) {
+    const policySnap = await db.collection('routing_policies').doc('default_v1').get();
+    weights = policySnap.exists
+      ? policySnap.data().weights
+      : { nicheMatch: 0.40, geographyMatch: 0.20, aumBandMatch: 0.20, capacityHeadroom: 0.10, fairness: 0.10 };
+  }
 
   const scored = advisors.map(({ uid, profile, activeCount, bandOK }) => {
     const cap = profile.activeLeadCap || 25;
@@ -497,7 +555,7 @@ function checkAUMBand(aum, bands) {
 }
 
 // ── finalizeAssignment ──────────────────────────────────────
-async function finalizeAssignment(lead, masterLeadId, winner, queueRef) {
+async function finalizeAssignment(lead, masterLeadId, winner, queueRef, routingContext = null) {
   const now = new Date().toISOString();
   const sla = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(); // 30 days
 
@@ -542,7 +600,20 @@ async function finalizeAssignment(lead, masterLeadId, winner, queueRef) {
     updatedAt:         now,
   });
 
+  // 4. Maintain denormalized counter on advisor_pool
+  batch.set(db.collection('advisor_pool').doc(winner.uid), {
+    activeLeadCount: admin.firestore.FieldValue.increment(1),
+    updatedAt: now,
+  }, { merge: true });
+
   await batch.commit();
+
+  if (routingContext?.activeCountCache) {
+    const prev = routingContext.activeCountCache.get(winner.uid);
+    if (typeof prev === 'number') {
+      routingContext.activeCountCache.set(winner.uid, prev + 1);
+    }
+  }
 
   await log('lead_assigned', {
     masterLeadId, assignmentId: assignRef.id,
@@ -575,99 +646,90 @@ exports.runGovernance = onSchedule('every 24 hours', async (event) => {
     const slaThreshold   = new Date(Date.now() - slaWindowDays * 24 * 60 * 60 * 1000).toISOString();
     console.info(`[Governance] SLA window: ${slaWindowDays}d | Cap warning: ${Math.round(capWarningPct*100)}%`);
 
-    // ── Track 1: SLA breach audit (lead_assignments only — Sprint 4 unified) ─────
+    // ── Track 1: SLA breach audit (capped + batch flag lookup) ─────
     const laBreached = await db.collection('lead_assignments')
       .where('ownershipStatus', '==', 'active')
       .where('slaDeadline', '<', now)
+      .limit(500)
       .get();
 
-    for (const doc of laBreached.docs) {
-      const a = doc.data();
-      await _flagStale({
-        collection: 'lead_assignments', docId: doc.id,
-        masterLeadId: a.masterLeadId, ownerUid: a.ownerUid,
-        assignedAt: a.assignedAt, status: a.advisorStatus || a.status,
-        slaWindowDays, now,
-      });
-      flagged++;
+    if (!laBreached.empty) {
+      const flagRefs = laBreached.docs.map(d => db.collection('governance_flags').doc(`lead_assignments_${d.id}`));
+      const existingSnaps = await getAllDocsByRefs(db, flagRefs, 200);
+      const existingSet = new Set(existingSnaps.filter(s => s?.exists).map(s => s.id));
+      for (const doc of laBreached.docs) {
+        const flagId = `lead_assignments_${doc.id}`;
+        if (existingSet.has(flagId)) continue;
+        const a = doc.data();
+        await _flagStale({
+          collection: 'lead_assignments', docId: doc.id,
+          masterLeadId: a.masterLeadId, ownerUid: a.ownerUid,
+          assignedAt: a.assignedAt, status: a.advisorStatus || a.status,
+          slaWindowDays, now, skipExistsCheck: true,
+        });
+        flagged++;
+      }
     }
     console.info(`[Governance] SLA breaches: ${laBreached.size}`);
 
-    // ── Track 2: Cap-warning sweep (P2) ────────────────────────────────
-    // For each advisor, count active lead_assignments and compare against
-    // (cap * capWarningPct). Soft-cap advisors use a slightly lower threshold
-    // (capWarningPct - 0.05) because they already have a 1-lead buffer.
+    // ── Track 2: Cap-warning sweep (count aggregations + batched flag reads) ──
     let capWarnings = 0;
     const poolSnap = await db.collection('advisor_pool')
       .where('eligibleForRouting', '==', true)
+      .select('activeLeadCap', 'capPolicy', 'firmName')
       .get();
 
-    for (const poolDoc of poolSnap.docs) {
-      const ap        = poolDoc.data();
-      const uid       = poolDoc.id;
-      const cap       = ap.activeLeadCap || 25;
-      const capPolicy = (ap.capPolicy || 'hard').toLowerCase();
-      // Soft-cap advisors already have a 1-lead grace slot — warn slightly earlier
-      const threshold = capPolicy === 'soft'
-        ? Math.max(0, capWarningPct - 0.05)
-        : capWarningPct;
-      const warnAt = Math.floor(cap * threshold); // e.g. 90% of 30 = 27
+    const flagRefs = poolSnap.docs.map(d => db.collection('governance_flags').doc(`cap_warning_${d.id}`));
+    const flagSnaps = await getAllDocsByRefs(db, flagRefs, 200);
+    const flagById = new Map(flagSnaps.filter(Boolean).map(s => [s.id, s]));
 
-      const activeSnap = await db.collection('lead_assignments')
-        .where('ownerUid', '==', uid)
-        .where('ownershipStatus', '==', 'active')
-        .get();
-      const totalActive = activeSnap.size;
+    const GOV_BATCH = 20;
+    for (let i = 0; i < poolSnap.docs.length; i += GOV_BATCH) {
+      const slice = poolSnap.docs.slice(i, i + GOV_BATCH);
+      const activeCounts = await Promise.all(
+        slice.map(poolDoc => countQuery(
+          db.collection('lead_assignments')
+            .where('ownerUid', '==', poolDoc.id)
+            .where('ownershipStatus', '==', 'active')
+        ))
+      );
 
-      const flagId = `cap_warning_${uid}`;
+      for (let j = 0; j < slice.length; j++) {
+        const poolDoc     = slice[j];
+        const ap          = poolDoc.data() || {};
+        const uid         = poolDoc.id;
+        const cap         = ap.activeLeadCap || 25;
+        const capPolicy   = (ap.capPolicy || 'hard').toLowerCase();
+        const threshold   = capPolicy === 'soft' ? Math.max(0, capWarningPct - 0.05) : capWarningPct;
+        const warnAt      = Math.floor(cap * threshold);
+        const totalActive = activeCounts[j];
+        const flagId      = `cap_warning_${uid}`;
+        const existingFlag = flagById.get(flagId);
 
-      if (totalActive >= warnAt) {
-        // ━ Write / refresh cap-warning flag ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-        const existingFlag = await db.collection('governance_flags').doc(flagId).get();
-        if (existingFlag.exists && !existingFlag.data().resolvedAt) {
-          // Already active — refresh the count only (don't duplicate)
+        if (totalActive >= warnAt) {
+          if (existingFlag?.exists && !existingFlag.data().resolvedAt) {
+            await db.collection('governance_flags').doc(flagId).update({
+              totalActive, cap, warnAt, capWarningPct: threshold, updatedAt: now,
+            });
+          } else {
+            await db.collection('governance_flags').doc(flagId).set({
+              reason: 'approaching_cap', ownerUid: uid, firmName: ap.firmName || uid,
+              cap, capPolicy, capWarningPct: threshold, warnAt, totalActive,
+              pctFull: Math.round((totalActive / cap) * 100),
+              flaggedAt: now, updatedAt: now, resolvedAt: null, resolvedBy: null, resolution: null,
+              sourceCollection: 'lead_assignments',
+            });
+            await log('cap_warning_flagged', {
+              ownerUid: uid, firmName: ap.firmName || uid, totalActive, cap, warnAt, capPolicy,
+              agentId: 'runGovernance_v1',
+              detail: `Cap warning: ${totalActive}/${cap} (${Math.round(totalActive / cap * 100)}%) — policy:${capPolicy}`,
+            });
+            capWarnings++;
+          }
+        } else if (existingFlag?.exists && !existingFlag.data().resolvedAt) {
           await db.collection('governance_flags').doc(flagId).update({
-            totalActive, cap, warnAt, capWarningPct: threshold,
-            updatedAt: now,
-          });
-        } else {
-          // New or previously resolved — (re)write
-          await db.collection('governance_flags').doc(flagId).set({
-            reason:         'approaching_cap',
-            ownerUid:       uid,
-            firmName:       ap.firmName || uid,
-            cap,
-            capPolicy,
-            capWarningPct:  threshold,
-            warnAt,
-            totalActive,
-            pctFull:        Math.round((totalActive / cap) * 100),
-            flaggedAt:      now,
-            updatedAt:      now,
-            resolvedAt:     null,
-            resolvedBy:     null,
-            resolution:     null,
-            sourceCollection: 'lead_assignments',
-          });
-          await log('cap_warning_flagged', {
-            ownerUid: uid,
-            firmName: ap.firmName || uid,
-            totalActive, cap, warnAt, capPolicy,
-            agentId: 'runGovernance_v1',
-            detail: `Cap warning: ${totalActive}/${cap} (${Math.round(totalActive/cap*100)}%) — policy:${capPolicy}`,
-          });
-          capWarnings++;
-        }
-      } else {
-        // ━ Auto-resolve stale cap-warning if advisor dropped below threshold ━━
-        const existingFlag = await db.collection('governance_flags').doc(flagId).get();
-        if (existingFlag.exists && !existingFlag.data().resolvedAt) {
-          await db.collection('governance_flags').doc(flagId).update({
-            resolvedAt:  now,
-            resolvedBy:  'runGovernance_v1',
-            resolution:  'cap_dropped_below_threshold',
-            totalActive, // final count at resolution
-            updatedAt:   now,
+            resolvedAt: now, resolvedBy: 'runGovernance_v1',
+            resolution: 'cap_dropped_below_threshold', totalActive, updatedAt: now,
           });
           console.info(`[Governance] Auto-resolved cap warning for ${uid} (${totalActive}/${cap})`);
         }
@@ -680,10 +742,12 @@ exports.runGovernance = onSchedule('every 24 hours', async (event) => {
 
 
 // Helper: write a governance_flags doc (idempotent by docId)
-async function _flagStale({ collection, docId, masterLeadId, ownerUid, assignedAt, status, slaWindowDays, now }) {
+async function _flagStale({ collection, docId, masterLeadId, ownerUid, assignedAt, status, slaWindowDays, now, skipExistsCheck = false }) {
   const flagId = `${collection}_${docId}`;
-  const existing = await db.collection('governance_flags').doc(flagId).get();
-  if (existing.exists) return; // already flagged
+  if (!skipExistsCheck) {
+    const existing = await db.collection('governance_flags').doc(flagId).get();
+    if (existing.exists) return; // already flagged
+  }
 
   await db.collection('governance_flags').doc(flagId).set({
     sourceCollection: collection,
@@ -827,17 +891,23 @@ exports.sendDailyDigest = onSchedule('0 12 * * *', async (event) => {
 
   let sent = 0, failed = 0;
 
-  for (const uid of uids) {
-    const events = byAdvisor[uid];
-    try {
-      const [userRecord, poolSnap] = await Promise.all([
-        admin.auth().getUser(uid),
-        db.collection('advisor_pool').doc(uid).get(),
-      ]);
+  const poolRefs = uids.map(uid => db.collection('advisor_pool').doc(uid));
+  const poolSnaps = await getAllDocsByRefs(db, poolRefs, 200);
+  const poolByUid = new Map(poolSnaps.filter(s => s?.exists).map(s => [s.id, s.data() || {}]));
+
+  const DIGEST_BATCH = 10;
+  for (let i = 0; i < uids.length; i += DIGEST_BATCH) {
+    const chunk = uids.slice(i, i + DIGEST_BATCH);
+    const settled = await Promise.allSettled(chunk.map(async (uid) => {
+      const events = byAdvisor[uid];
+      const userRecord = await admin.auth().getUser(uid);
       const email = userRecord.email;
-      if (!email) { console.warn(`[DigestCron] No email for uid ${uid} — skip`); continue; }
+      if (!email) {
+        console.warn(`[DigestCron] No email for uid ${uid} — skip`);
+        return 'skipped';
+      }
       const name     = userRecord.displayName || email.split('@')[0];
-      const poolData = poolSnap.exists ? poolSnap.data() : {};
+      const poolData = poolByUid.get(uid) || {};
       const digest   = buildDigestContent(name, dateStr, events, poolData);
 
       await resend.emails.send({
@@ -847,14 +917,17 @@ exports.sendDailyDigest = onSchedule('0 12 * * *', async (event) => {
         text:    digest.text,
         html:    digest.html,
       });
-
-      sent++;
       console.info(`[DigestCron] ✅ Sent ${digest.brand.brandName} digest to ${email} (${digest.stats.outreachSent} sent, ${digest.stats.meetingsBooked} booked)`);
+      return 'sent';
+    }));
 
-    } catch (e) {
-      failed++;
-      console.error(`[DigestCron] ❌ Failed for uid ${uid}:`, e.message);
-    }
+    settled.forEach((res, idx) => {
+      if (res.status === 'fulfilled' && res.value === 'sent') sent++;
+      else if (res.status === 'rejected') {
+        failed++;
+        console.error(`[DigestCron] ❌ Failed for uid ${chunk[idx]}:`, res.reason?.message || res.reason);
+      }
+    });
   }
 
   // Audit log
@@ -897,175 +970,14 @@ exports.getLeadsByIds = onCall({ enforceAppCheck: false }, async (req) => {
   if (!req.auth) {
     throw new functions.https.HttpsError('unauthenticated', 'Authentication required.');
   }
-
-  const callerUid   = req.auth.uid;
-  const callerEmail = req.auth.token.email || '';
-  const isOperator  = ['kosal@fin-tegration.com', 'kprum1@gmail.com', 'kerby@kerbyandcristina.com'].includes(callerEmail.toLowerCase());
-
   const { ids, advisorMode, vertical } = req.data || {};
-  const requestedVertical = typeof vertical === 'string' ? vertical.trim().toLowerCase() : '';
-
-  // ── ADVISOR MODE: no ids needed — CF loads everything server-side ──────
-  // Called with { advisorMode: true } from db.js Step 1+2 combined.
-  // Admin SDK bypasses ALL Firestore rules and index requirements.
-  // This is the reliable path for all non-operator advisors.
-  if (advisorMode || !Array.isArray(ids) || ids.length === 0) {
-    const uid = callerUid; // always scoped to the authenticated caller
-
-    // Step A: get all active assignments for this advisor (Admin SDK — no rules/indexes needed)
-    const assignSnap = await db.collection('lead_assignments')
-      .where('ownerUid', '==', uid)
-      .where('ownershipStatus', 'in', ['active', 'pending'])
-      .limit(1000)
-      .get();
-
-    // Operator view: if operator has < 10 direct assignments, load up to 1,000 leads
-    if (isOperator && assignSnap.size < 10) {
-      let rawDocs;
-      if (requestedVertical === 'real_estate') {
-        const [phoneSnap, emailSnap, baseSnap] = await Promise.all([
-          db.collection('master_leads')
-            .where('vertical', '==', 'real_estate')
-            .where('phone', '>', '')
-            .limit(800)
-            .get()
-            .catch(() => ({ docs: [] })),
-          db.collection('master_leads')
-            .where('vertical', '==', 'real_estate')
-            .where('email', '>', '')
-            .limit(200)
-            .get()
-            .catch(() => ({ docs: [] })),
-          db.collection('master_leads')
-            .where('vertical', '==', 'real_estate')
-            .limit(1000)
-            .get(),
-        ]);
-        const byId = new Map();
-        for (const snap of [phoneSnap, emailSnap, baseSnap]) {
-          for (const d of snap.docs) {
-            if (!byId.has(d.id)) byId.set(d.id, { id: d.id, ...d.data() });
-          }
-        }
-        // Sort enriched + direct-contact records first, then highest property value
-        rawDocs = [...byId.values()]
-          .sort((a, b) => {
-            const rankA = (a.email && a.phone ? 4 : (a.email || a.phone ? 2 : 0)) + (a.enrichmentStatus === 'enriched' ? 1 : 0);
-            const rankB = (b.email && b.phone ? 4 : (b.email || b.phone ? 2 : 0)) + (b.enrichmentStatus === 'enriched' ? 1 : 0);
-            if (rankB !== rankA) return rankB - rankA;
-            return Number(b.homeValue || 0) - Number(a.homeValue || 0);
-          })
-          .slice(0, 1000);
-      } else {
-        const opSnap = await db.collection('master_leads')
-          .where('enrichmentStatus', '==', 'enriched')
-          .limit(1000)
-          .get();
-        rawDocs = opSnap.docs.map(d => ({ id: d.id, ...d.data() }));
-      }
-      const opLeads = [];
-      const opAssignments = [];
-      rawDocs.forEach(data => {
-        if (!data.firstName && !data.fullName && !data.company && !data.firmName) return;
-        opLeads.push(data);
-        opAssignments.push({
-          assignmentId: data.id,
-          masterLeadId: data.id,
-          ownerUid: uid,
-          ownershipStatus: 'active',
-          status: data.status || 'New',
-          priorityScore: data.priorityScore || data.fitScore || 75,
-          ...(data.vertical ? { vertical: data.vertical } : {}),
-          ...(data.verticals ? { verticals: data.verticals } : {}),
-          ...(data.reNicheId ? { reNicheId: data.reNicheId } : {}),
-          ...(data.dealSide ? { dealSide: data.dealSide } : {}),
-          ...(data.coOwner ? { coOwner: data.coOwner } : {}),
-          ...(data.propertyPid ? { propertyPid: data.propertyPid } : {}),
-        });
-      });
-      return {
-        leads:        opLeads,
-        assignments:  opAssignments,
-        advisorMode:  true,
-        operatorView: true,
-        count:        opLeads.length,
-      };
-    }
-
-    if (assignSnap.empty) {
-      return { leads: [], assignments: [], advisorMode: true, count: 0 };
-    }
-
-    // Build assignment map: masterLeadId → assignment doc
-    const assignments = [];
-    const masterLeadIds = [];
-    assignSnap.docs.forEach(d => {
-      const a = { assignmentId: d.id, ...d.data() };
-      assignments.push(a);
-      if (a.masterLeadId) masterLeadIds.push(a.masterLeadId);
-    });
-
-    // Step B: fetch all master_leads in parallel (Admin SDK — no rules)
-    const CHUNK = 200;
-    const chunks = [];
-    for (let i = 0; i < masterLeadIds.length; i += CHUNK) chunks.push(masterLeadIds.slice(i, i + CHUNK));
-
-    const allLeads = {};
-    for (const chunk of chunks) {
-      const fetches = chunk.map(id =>
-        db.collection('master_leads').doc(id).get()
-          .then(snap => snap.exists ? { id: snap.id, ...snap.data() } : null)
-          .catch(() => null)
-      );
-      const results = await Promise.all(fetches);
-      results.filter(Boolean).forEach(l => { allLeads[l.id] = l; });
-    }
-
-    return {
-      leads:       Object.values(allLeads),
-      assignments: assignments,
-      advisorMode: true,
-      count:       assignSnap.size,
-    };
-  }
-
-  // ── STANDARD MODE: caller provides specific IDs ────────────────────────
-  const MAX_IDS = 200;
-  const safeIds = ids.slice(0, MAX_IDS);
-
-  // Operator fast path
-  if (isOperator) {
-    const fetches = safeIds.map(id =>
-      db.collection('master_leads').doc(id).get()
-        .then(snap => snap.exists ? { id: snap.id, ...snap.data() } : null)
-        .catch(() => null)
-    );
-    const results = await Promise.all(fetches);
-    return { leads: results.filter(Boolean), operator: true };
-  }
-
-  // Advisor standard path — verify ownership
-  const assignSnap = await db.collection('lead_assignments')
-    .where('ownerUid', '==', callerUid)
-    .where('ownershipStatus', 'in', ['active', 'pending'])
-    .limit(500)
-    .get();
-
-  const authorizedIds = new Set(
-    assignSnap.docs.map(d => d.data().masterLeadId).filter(Boolean)
-  );
-
-  const authorizedRequested = safeIds.filter(id => authorizedIds.has(id));
-  if (authorizedRequested.length === 0) return { leads: [] };
-
-  const fetches = authorizedRequested.map(id =>
-    db.collection('master_leads').doc(id).get()
-      .then(snap => snap.exists ? { id: snap.id, ...snap.data() } : null)
-      .catch(() => null)
-  );
-
-  const results = await Promise.all(fetches);
-  return { leads: results.filter(Boolean) };
+  return repo.getLeadsForCaller({
+    callerUid: req.auth.uid,
+    callerEmail: req.auth.token.email || '',
+    ids,
+    advisorMode,
+    vertical,
+  });
 });
 
 
@@ -1298,7 +1210,7 @@ exports.getAdminDashboardData = onCall({ enforceAppCheck: false }, async (req) =
   requireOperator(req);
 
   const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
-  const [presSnap, poolSnap, evSnap, assignSnap, mlSnap, allAssignSnap, govSnap, econSnap, outcomesSnap] = await Promise.all([
+  const [presSnap, poolSnap, evSnap, assignSnap, mlSnap, allAssignSnap, govSnap, econSnap, outcomesSnap, totalMasterLeadsCount, totalAssignmentsCount] = await Promise.all([
     db.collection('operator_presence').orderBy('lastSeen', 'desc').get().catch(() => ({ docs: [] })),
     db.collection('advisor_pool').get().catch(() => ({ docs: [] })),
     db.collection('funnel_events').where('ts', '>=', since).limit(3000).get().catch(() => ({ docs: [] })),
@@ -1308,6 +1220,8 @@ exports.getAdminDashboardData = onCall({ enforceAppCheck: false }, async (req) =
     db.collection('governance_flags').orderBy('flaggedAt', 'desc').limit(200).get().catch(() => ({ docs: [] })),
     db.collection('pilot_economics').get().catch(() => ({ docs: [] })),
     db.collection('outreach_outcomes').limit(2000).get().catch(() => ({ docs: [] })),
+    countQuery(db.collection('master_leads')).catch(() => 0),
+    countQuery(db.collection('lead_assignments')).catch(() => 0),
   ]);
 
   const ownerMap = {};
@@ -1380,6 +1294,11 @@ exports.getAdminDashboardData = onCall({ enforceAppCheck: false }, async (req) =
     masterLeads:     mlSnap.docs.map(d => ({ id: d.id, ownerUid: ownerMap[d.id] || null, ...d.data() })),
     governanceFlags: govSnap.docs.map(d => ({ id: d.id, ...d.data() })),
     unitEconomics,
+    totals: {
+      masterLeads: totalMasterLeadsCount,
+      assignments: totalAssignmentsCount,
+      advisors:    poolSnap.docs.length,
+    },
   };
 });
 
@@ -1441,316 +1360,45 @@ exports.syncWholesalerPipeline = onCall({ enforceAppCheck: false }, async (req) 
 // ═══════════════════════════════════════════════════════════════════════════
 // AGENT 12: enrichLeadOnDemand — Server-Side Apollo + PDL Enrichment
 // ═══════════════════════════════════════════════════════════════════════════
-exports.enrichLeadOnDemand = onCall({ enforceAppCheck: false }, async (req) => {
+async function _runCallableService(req, handler) {
   if (!req.auth) {
     throw new functions.https.HttpsError('unauthenticated', 'Authentication required.');
   }
-  const callerUid   = req.auth.uid;
-  const callerEmail = (req.auth.token.email || '').toLowerCase();
-  const isOperator  = OPERATOR_ALLOWLIST.includes(callerEmail);
-  const { masterLeadId, force } = req.data || {};
-
-  if (!masterLeadId || typeof masterLeadId !== 'string') {
-    throw new functions.https.HttpsError('invalid-argument', 'masterLeadId is required.');
-  }
-
-  if (!isOperator) {
-    const assignSnap = await db.collection('lead_assignments')
-      .where('ownerUid', '==', callerUid)
-      .where('masterLeadId', '==', masterLeadId)
-      .limit(1)
-      .get();
-    if (assignSnap.empty) {
-      throw new functions.https.HttpsError('permission-denied', 'Not authorized to enrich this contact.');
-    }
-  }
-
-  const leadRef  = db.collection('master_leads').doc(masterLeadId);
-  const leadSnap = await leadRef.get();
-  if (!leadSnap.exists) {
-    throw new functions.https.HttpsError('not-found', 'Contact not found.');
-  }
-
-  const leadData = { id: leadSnap.id, ...leadSnap.data() };
-  if (leadData.email && leadData.phone && !(force && isOperator)) {
-    return {
-      ok: true,
-      updated: false,
-      alreadyComplete: true,
-      fields: {
-        email: leadData.email,
-        phone: leadData.phone,
-        linkedInUrl: leadData.linkedInUrl || '',
-      },
-      providers: [],
-    };
-  }
-
-  const result = await enrichLeadRecord(leadData);
-  if (result.updated && result.patch) {
-    await leadRef.update(result.patch);
-    await log('lead_enriched', {
-      masterLeadId,
-      ownerUid: callerUid,
-      sources: result.patch.enrichmentSources || [],
-      agentId: 'enrichLeadOnDemand_v1',
-      detail: `Enriched via ${(result.patch.enrichmentSources || []).join(', ') || 'none'}`,
-    });
-  }
-
-  return {
-    ok: true,
-    updated: result.updated,
-    skipped: result.skipped || null,
-    fields: result.fields || {},
-    providers: (result.providers || []).map(p => ({
-      provider: p.provider,
-      matched: Boolean(p.matched),
-      skipped: p.skipped || null,
-      status: p.status || null,
-      reason: p.reason || p.rejected || null,
-    })),
+  const caller = {
+    uid: req.auth.uid,
+    email: (req.auth.token.email || '').toLowerCase(),
   };
-});
-
-// ═══════════════════════════════════════════════════════════════════════════
-// AGENT 13: CRM Integrations (HubSpot, Salesforce, Follow Up Boss, Webhook)
-// Credentials live in Admin-SDK-only `crm_secrets/{uid}` (never client-readable).
-// Automatically migrates any legacy `users/{uid}/data/crmIntegrations` doc on access.
-// ═══════════════════════════════════════════════════════════════════════════
-async function _loadUserCrmSecrets(uid) {
-  const secretRef = db.collection('crm_secrets').doc(uid);
-  const secretSnap = await secretRef.get();
-  if (secretSnap.exists) return secretSnap.data() || {};
-
-  const legacyRef = db.collection('users').doc(uid).collection('data').doc('crmIntegrations');
-  const legacySnap = await legacyRef.get();
-  if (!legacySnap.exists) return {};
-
-  const data = legacySnap.data() || {};
-  await secretRef.set(data, { merge: true });
-  await legacyRef.delete().catch(() => {});
-  return data;
+  try {
+    return await handler({ repo, env: process.env, caller, data: req.data || {} });
+  } catch (err) {
+    const validCodes = new Set(['invalid-argument', 'permission-denied', 'not-found', 'failed-precondition', 'unauthenticated']);
+    const code = validCodes.has(err?.code) ? err.code : 'failed-precondition';
+    throw new functions.https.HttpsError(code, err?.message || 'Service request failed.');
+  }
 }
 
-exports.saveCrmIntegrations = onCall({ enforceAppCheck: false }, async (req) => {
-  if (!req.auth) {
-    throw new functions.https.HttpsError('unauthenticated', 'Authentication required.');
-  }
-  const uid  = req.auth.uid;
-  const data = req.data || {};
-  const ref  = db.collection('crm_secrets').doc(uid);
-  const existing = await _loadUserCrmSecrets(uid);
-  const next = {
-    hubspot:      { ...(existing.hubspot || {}) },
-    salesforce:   { ...(existing.salesforce || {}) },
-    followupboss: { ...(existing.followupboss || {}) },
-    webhook:      { ...(existing.webhook || {}) },
-    updatedAt:    new Date().toISOString(),
-  };
+exports.enrichLeadOnDemand = onCall({ enforceAppCheck: false }, (req) => _runCallableService(req, enrichLead));
 
-  try {
-    if (data.hubspot?.clear) {
-      next.hubspot = {};
-    } else if (typeof data.hubspot?.accessToken === 'string' && data.hubspot.accessToken.trim()) {
-      next.hubspot.accessToken = data.hubspot.accessToken.trim();
-    }
+// ═══════════════════════════════════════════════════════════════════════════
+// AGENT 13: CRM Integrations (HubSpot, Salesforce, FUB, GHL, kvCORE, Lofty, Pipedrive, Webhook)
+// Credentials live in Admin-SDK-only `crm_secrets/{uid}` (never client-readable).
+// ═══════════════════════════════════════════════════════════════════════════
+exports.saveCrmIntegrations = onCall({ enforceAppCheck: false }, (req) => _runCallableService(req, saveCrmConfig));
 
-    if (data.salesforce?.clear) {
-      next.salesforce = {};
-    } else if (data.salesforce) {
-      if (typeof data.salesforce.instanceUrl === 'string' && data.salesforce.instanceUrl.trim()) {
-        next.salesforce.instanceUrl = assertSafeHttpsUrl(data.salesforce.instanceUrl, 'Salesforce Instance URL');
-      }
-      if (typeof data.salesforce.accessToken === 'string' && data.salesforce.accessToken.trim()) {
-        next.salesforce.accessToken = data.salesforce.accessToken.trim();
-      }
-    }
+exports.getCrmIntegrationStatus = onCall({ enforceAppCheck: false }, (req) => _runCallableService(req, getCrmStatus));
 
-    if (data.followupboss?.clear) {
-      next.followupboss = {};
-    } else if (typeof data.followupboss?.apiKey === 'string' && data.followupboss.apiKey.trim()) {
-      next.followupboss.apiKey = data.followupboss.apiKey.trim();
-    }
-
-    if (data.webhook?.clear) {
-      next.webhook = {};
-    } else if (data.webhook) {
-      if (typeof data.webhook.webhookUrl === 'string' && data.webhook.webhookUrl.trim()) {
-        next.webhook.webhookUrl = assertSafeHttpsUrl(data.webhook.webhookUrl, 'Webhook URL');
-      }
-      if (typeof data.webhook.webhookSecret === 'string' && data.webhook.webhookSecret.trim()) {
-        next.webhook.webhookSecret = data.webhook.webhookSecret.trim();
-      }
-    }
-  } catch (err) {
-    throw new functions.https.HttpsError('invalid-argument', err.message);
-  }
-
-  await ref.set(next);
-  await db.collection('users').doc(uid).collection('data').doc('crmIntegrations').delete().catch(() => {});
-  return { ok: true, summary: sanitizeCrmDocSummary(next) };
-});
-
-exports.getCrmIntegrationStatus = onCall({ enforceAppCheck: false }, async (req) => {
-  if (!req.auth) {
-    throw new functions.https.HttpsError('unauthenticated', 'Authentication required.');
-  }
-  const docData = await _loadUserCrmSecrets(req.auth.uid);
-  return { ok: true, summary: sanitizeCrmDocSummary(docData) };
-});
-
-exports.syncLeadToCRM = onCall({ enforceAppCheck: false }, async (req) => {
-  if (!req.auth) {
-    throw new functions.https.HttpsError('unauthenticated', 'Authentication required.');
-  }
-  const callerUid   = req.auth.uid;
-  const callerEmail = (req.auth.token.email || '').toLowerCase();
-  const isOperator  = OPERATOR_ALLOWLIST.includes(callerEmail);
-  const { provider, masterLeadId, lead = {} } = req.data || {};
-  const key = typeof provider === 'string' ? provider.trim().toLowerCase() : '';
-  const handler = CRM_DISPATCH[key];
-
-  if (!handler) {
-    throw new functions.https.HttpsError('invalid-argument', `Unsupported CRM provider "${provider}".`);
-  }
-
-  const credsDoc = await _loadUserCrmSecrets(callerUid);
-  const providerCreds = credsDoc[key];
-  if (!providerCreds || Object.keys(providerCreds).length === 0) {
-    throw new functions.https.HttpsError('failed-precondition', `${key} is not configured in Settings yet.`);
-  }
-
-  let serverLead = {};
-  if (masterLeadId && typeof masterLeadId === 'string') {
-    if (!isOperator) {
-      const assignSnap = await db.collection('lead_assignments')
-        .where('ownerUid', '==', callerUid)
-        .where('masterLeadId', '==', masterLeadId)
-        .limit(1)
-        .get();
-      if (assignSnap.empty) {
-        throw new functions.https.HttpsError('permission-denied', 'Not authorized to sync this lead.');
-      }
-    }
-    const mlSnap = await db.collection('master_leads').doc(masterLeadId).get();
-    if (mlSnap.exists) serverLead = { masterLeadId: mlSnap.id, ...mlSnap.data() };
-  }
-
-  const mergedLead = normalizeLeadPayload({ ...serverLead, ...lead, masterLeadId: masterLeadId || lead.masterLeadId });
-
-  try {
-    const syncRes = await handler(mergedLead, providerCreds, callerEmail);
-    await log('crm_sync', {
-      provider: key,
-      ownerUid: callerUid,
-      masterLeadId: mergedLead.id || null,
-      remoteId: syncRes.remoteId || null,
-      agentId: 'syncLeadToCRM_v1',
-      detail: syncRes.message,
-    });
-    return syncRes;
-  } catch (err) {
-    throw new functions.https.HttpsError('failed-precondition', err.message || 'CRM sync failed.');
-  }
-});
+exports.syncLeadToCRM = onCall({ enforceAppCheck: false }, (req) => _runCallableService(req, syncLead));
 
 // ═══════════════════════════════════════════════════════════════════════════
 // AGENT 14: Google Stack Helpers (Gemini Extraction, Street View, Ads Loop)
 // ═══════════════════════════════════════════════════════════════════════════
-async function _verifyCallerLeadAccess(callerUid, callerEmail, masterLeadId) {
-  if (!masterLeadId || typeof masterLeadId !== 'string') return;
-  if (OPERATOR_ALLOWLIST.includes((callerEmail || '').toLowerCase())) return;
-  const assignSnap = await db.collection('lead_assignments')
-    .where('ownerUid', '==', callerUid)
-    .where('masterLeadId', '==', masterLeadId)
-    .limit(1)
-    .get();
-  if (assignSnap.empty) {
-    throw new functions.https.HttpsError('permission-denied', 'Not authorized for this contact.');
-  }
-}
+exports.extractDealFromNotes = onCall({ enforceAppCheck: false }, (req) => _runCallableService(req, extractDeal));
 
-exports.extractDealFromNotes = onCall({ enforceAppCheck: false }, async (req) => {
-  if (!req.auth) {
-    throw new functions.https.HttpsError('unauthenticated', 'Authentication required.');
-  }
-  const { notes, prospect = {}, masterLeadId = null } = req.data || {};
-  await _verifyCallerLeadAccess(req.auth.uid, req.auth.token.email, masterLeadId);
+exports.generateLocalAdCopy = onCall({ enforceAppCheck: false }, (req) => _runCallableService(req, generateAdCopy));
 
-  try {
-    const extracted = await extractDealFromNotesWithGemini({
-      notes,
-      prospect,
-      apiKey: process.env.GEMINI_API_KEY,
-    });
-    return { ok: true, extracted };
-  } catch (err) {
-    throw new functions.https.HttpsError('failed-precondition', err.message || 'Gemini deal extraction failed.');
-  }
-});
+exports.getPropertyStreetView = onCall({ enforceAppCheck: false }, (req) => _runCallableService(req, getStreetView));
 
-exports.generateLocalAdCopy = onCall({ enforceAppCheck: false }, async (req) => {
-  if (!req.auth) {
-    throw new functions.https.HttpsError('unauthenticated', 'Authentication required.');
-  }
-  const { targetCity, targetState, nicheName, avgDealValue, conversionNote } = req.data || {};
-  try {
-    const adCopy = await generateLocalAdCopyWithGemini({
-      targetCity,
-      targetState,
-      nicheName,
-      avgDealValue,
-      conversionNote,
-      apiKey: process.env.GEMINI_API_KEY,
-    });
-    return { ok: true, adCopy };
-  } catch (err) {
-    throw new functions.https.HttpsError('failed-precondition', err.message || 'Gemini ad copy generation failed.');
-  }
-});
-
-exports.getPropertyStreetView = onCall({ enforceAppCheck: false }, async (req) => {
-  if (!req.auth) {
-    throw new functions.https.HttpsError('unauthenticated', 'Authentication required.');
-  }
-  const { lat, lng, address, masterLeadId = null, size } = req.data || {};
-  await _verifyCallerLeadAccess(req.auth.uid, req.auth.token.email, masterLeadId);
-
-  try {
-    return await fetchStreetViewPreview({
-      lat,
-      lng,
-      address,
-      size,
-      apiKey: process.env.GOOGLE_MAPS_API_KEY,
-    });
-  } catch (err) {
-    throw new functions.https.HttpsError('failed-precondition', err.message || 'Street View lookup failed.');
-  }
-});
-
-exports.exportAdsConversions = onCall({ enforceAppCheck: false }, async (req) => {
-  if (!req.auth) {
-    throw new functions.https.HttpsError('unauthenticated', 'Authentication required.');
-  }
-  const { handoffs, customerId, conversionActionMap } = req.data || {};
-  let rows = Array.isArray(handoffs) ? handoffs : null;
-  if (!rows) {
-    const caSnap = await db.collection('users').doc(req.auth.uid).collection('data').doc('clickAnalytics').get();
-    rows = caSnap.exists ? (caSnap.data()?.handoffs || []) : [];
-  }
-  const formatted = formatGoogleAdsDataManagerPayload({
-    handoffs: rows,
-    customerId: customerId || process.env.GOOGLE_ADS_CUSTOMER_ID || '',
-    conversionActionMap: conversionActionMap || {},
-  });
-  return {
-    ok: true,
-    apiUploadConfigured: Boolean(process.env.GOOGLE_ADS_DEVELOPER_TOKEN && process.env.GOOGLE_ADS_REFRESH_TOKEN),
-    ...formatted,
-  };
-});
+exports.exportAdsConversions = onCall({ enforceAppCheck: false }, (req) => _runCallableService(req, exportAds));
 
 // ═══════════════════════════════════════════════════════════════════════════
 // AGENT 15: clickContractsWebhook — Inbound Deal Stage Sync (HMAC-SHA256)
@@ -1761,66 +1409,16 @@ exports.clickContractsWebhook = onRequest({ cors: false, rawBody: true }, async 
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed — use POST' });
   }
-
-  const webhookSecret = process.env.CLICK_CONTRACTS_WEBHOOK_SECRET;
-  if (!webhookSecret || !String(webhookSecret).trim()) {
-    return res.status(503).json({
-      error: 'CLICK_CONTRACTS_WEBHOOK_SECRET not configured yet in functions/.env',
-    });
-  }
-
   const sigHeader = req.get('x-clickcontracts-signature') || req.get('x-signature-256') || '';
-  if (!verifyClickContractsSignature(req.rawBody || JSON.stringify(req.body || {}), sigHeader, webhookSecret)) {
-    return res.status(401).json({ error: 'Invalid webhook signature' });
-  }
-
-  let update;
   try {
-    update = normalizeClickContractsWebhookPayload(req.body || {});
-  } catch (err) {
-    return res.status(400).json({ error: err.message });
-  }
-
-  const caRef = db.collection('users').doc(update.ownerUid).collection('data').doc('clickAnalytics');
-  try {
-    const result = await db.runTransaction(async (tx) => {
-      const snap = await tx.get(caRef);
-      const existing = snap.exists ? (snap.data()?.handoffs || []) : [];
-      const applied = applyClickContractsStageUpdate(existing, update);
-      if (!applied.matched) return { matched: false };
-
-      tx.set(caRef, {
-        handoffs: applied.handoffs,
-        updatedAt: new Date().toISOString(),
-      }, { merge: true });
-      return { matched: true, updatedRecord: applied.updatedRecord };
+    const result = await handleClickContractsWebhook({
+      repo,
+      env: process.env,
+      rawBody: req.rawBody,
+      signatureHeader: sigHeader,
+      body: req.body || {},
     });
-
-    if (!result.matched) {
-      return res.status(404).json({ error: 'Matching Click Contracts handoff record not found' });
-    }
-
-    await Promise.all([
-      db.collection('funnel_events').add({
-        event: 'click_contracts_stage_synced',
-        advisorUid: update.ownerUid,
-        prospectId: result.updatedRecord.prospectId || null,
-        stage: update.stage,
-        externalDealId: update.externalDealId || null,
-        app: 'click-contacts',
-        ts: new Date().toISOString(),
-      }),
-      log('click_contracts_webhook', {
-        ownerUid: update.ownerUid,
-        handoffId: result.updatedRecord.id || null,
-        stage: update.stage,
-        externalDealId: update.externalDealId || null,
-        agentId: 'clickContractsWebhook_v1',
-        detail: `Synced Click Contracts stage -> ${update.stage}`,
-      }),
-    ]);
-
-    return res.status(200).json({ ok: true, handoff: result.updatedRecord });
+    return res.status(result.status).json(result.body);
   } catch (err) {
     console.error('[clickContractsWebhook] Error:', err);
     return res.status(500).json({ error: 'Internal webhook error' });

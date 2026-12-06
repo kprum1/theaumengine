@@ -1,7 +1,12 @@
 'use strict';
 
+const SCHEMA_VERSION       = 'clickcontacts.lead.v1';
 const HUBSPOT_CONTACTS_URL = 'https://api.hubapi.com/crm/v3/objects/contacts';
 const FUB_EVENTS_URL       = 'https://api.followupboss.com/v1/events';
+const GHL_UPSERT_URL       = 'https://services.leadconnectorhq.com/contacts/upsert';
+const KVCORE_CONTACTS_URL  = 'https://api.kvcore.com/v2/public/contacts';
+const LOFTY_LEADS_URL      = 'https://api.lofty.com/v1.0/leads';
+const PIPEDRIVE_PERSONS_URL = 'https://api.pipedrive.com/v1/persons';
 
 function cleanStr(v) {
   return typeof v === 'string' ? v.trim() : '';
@@ -47,6 +52,17 @@ function assertSafeHttpsUrl(rawUrl, fieldName = 'URL') {
   return parsed.toString().replace(/\/+$/, '');
 }
 
+function _buildSummaryLine(lead) {
+  return [
+    lead.niche ? `Segment: ${lead.niche}` : '',
+    lead.dealSide ? `Deal Side: ${lead.dealSide}` : '',
+    lead.address ? `Property: ${lead.address}` : '',
+    lead.parcelId ? `Parcel/MLS: ${lead.parcelId}` : '',
+    lead.coOwner ? `Co-Owner: ${lead.coOwner}` : '',
+    lead.notes ? `Notes: ${lead.notes}` : '',
+  ].filter(Boolean).join(' | ');
+}
+
 function normalizeLeadPayload(lead = {}) {
   const firstName = cleanStr(lead.firstName) || cleanStr(lead.name).split(/\s+/)[0] || 'Contact';
   const lastName  = cleanStr(lead.lastName)  || cleanStr(lead.name).split(/\s+/).slice(1).join(' ') || 'Unknown';
@@ -59,8 +75,14 @@ function normalizeLeadPayload(lead = {}) {
   const dealSide  = cleanStr(lead.dealSide) || 'Listing';
   const vertical  = cleanStr(lead.vertical) || 'real_estate';
   const company   = cleanStr(lead.company) || (vertical === 'real_estate' ? (address || 'Private Homeowner') : 'Private Client');
+  const homeValue = Number(lead.homeValue || 0) || null;
+  const coOwner   = cleanStr(lead.coOwner);
+  const parcelId  = cleanStr(lead.propertyPid || lead.parcelId);
+  const attr      = (lead.attribution && typeof lead.attribution === 'object') ? lead.attribution : {};
+  const enr       = (lead.enrichment && typeof lead.enrichment === 'object') ? lead.enrichment : {};
 
   return {
+    schemaVersion: SCHEMA_VERSION,
     id: cleanStr(lead.masterLeadId || lead.id),
     firstName,
     lastName,
@@ -73,33 +95,60 @@ function normalizeLeadPayload(lead = {}) {
     city,
     state,
     zip,
-    homeValue: Number(lead.homeValue || 0) || null,
+    homeValue,
     assets: cleanStr(lead.assets),
     niche: cleanStr(lead.niche),
     nicheId: cleanStr(lead.nicheId || lead.reNicheId),
     dealSide,
-    coOwner: cleanStr(lead.coOwner),
-    parcelId: cleanStr(lead.propertyPid || lead.parcelId),
+    coOwner,
+    parcelId,
     vertical,
     source: cleanStr(lead.source) || 'Click Contacts',
     status: cleanStr(lead.status) || 'New',
     notes: cleanStr(lead.notes),
+    property: {
+      address,
+      city,
+      state,
+      zip,
+      homeValue,
+      parcelId,
+      dealSide,
+      coOwner,
+    },
+    enrichment: {
+      enrichmentStatus: cleanStr(lead.enrichmentStatus) || (email || phone ? 'enriched' : 'pending'),
+      enrichmentSources: Array.isArray(lead.enrichmentSources) ? lead.enrichmentSources : (Array.isArray(enr.enrichmentSources) ? enr.enrichmentSources : []),
+      linkedInUrl: cleanStr(lead.linkedInUrl || enr.linkedInUrl),
+      contactConfidence: cleanStr(enr.contactConfidence),
+    },
+    attribution: {
+      gclid: cleanStr(attr.gclid || lead.gclid),
+      wbraid: cleanStr(attr.wbraid || lead.wbraid),
+      gbraid: cleanStr(attr.gbraid || lead.gbraid),
+      utmSource: cleanStr(attr.utm_source || attr.utmSource),
+      utmMedium: cleanStr(attr.utm_medium || attr.utmMedium),
+      utmCampaign: cleanStr(attr.utm_campaign || attr.utmCampaign),
+    },
   };
+}
+
+async function _postJson(url, { headers = {}, body, timeoutMs = 12000 }) {
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const data = await resp.json().catch(() => ({}));
+  return { resp, data };
 }
 
 async function pushToHubSpot(lead, creds) {
   const token = cleanStr(creds?.accessToken);
   if (!token) throw new Error('HubSpot Private App token is not configured.');
 
-  const summary = [
-    lead.niche ? `Segment: ${lead.niche}` : '',
-    lead.dealSide ? `Deal Side: ${lead.dealSide}` : '',
-    lead.address ? `Property: ${lead.address}` : '',
-    lead.parcelId ? `Parcel/MLS: ${lead.parcelId}` : '',
-    lead.coOwner ? `Co-Owner: ${lead.coOwner}` : '',
-    lead.notes ? `Notes: ${lead.notes}` : '',
-  ].filter(Boolean).join(' | ');
-
+  const summary = _buildSummaryLine(lead);
   const properties = {
     firstname: lead.firstName,
     lastname:  lead.lastName,
@@ -114,17 +163,11 @@ async function pushToHubSpot(lead, creds) {
     ...(summary ? { hs_content_membership_notes: summary } : {}),
   };
 
-  const resp = await fetch(HUBSPOT_CONTACTS_URL, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${token}`,
-    },
-    body: JSON.stringify({ properties }),
-    signal: AbortSignal.timeout(12000),
+  const { resp, data } = await _postJson(HUBSPOT_CONTACTS_URL, {
+    headers: { Authorization: `Bearer ${token}` },
+    body: { properties },
   });
 
-  const data = await resp.json().catch(() => ({}));
   if (resp.ok) {
     return {
       ok: true,
@@ -177,17 +220,11 @@ async function pushToSalesforce(lead, creds) {
     Description: desc || undefined,
   };
 
-  const resp = await fetch(`${base}/services/data/v59.0/sobjects/Lead`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${token}`,
-    },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(12000),
+  const { resp, data } = await _postJson(`${base}/services/data/v59.0/sobjects/Lead`, {
+    headers: { Authorization: `Bearer ${token}` },
+    body,
   });
 
-  const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     const errMsg = Array.isArray(data) ? data[0]?.message : data?.message;
     throw new Error(errMsg || `Salesforce API error (${resp.status})`);
@@ -211,13 +248,7 @@ async function pushToFollowUpBoss(lead, creds) {
     source: 'Click Contacts',
     system: 'Click Suite',
     type: eventType,
-    message: [
-      lead.niche ? `Segment: ${lead.niche}` : '',
-      lead.dealSide ? `Side: ${lead.dealSide}` : '',
-      lead.parcelId ? `Parcel: ${lead.parcelId}` : '',
-      lead.coOwner ? `Co-Owner: ${lead.coOwner}` : '',
-      lead.notes ? `Notes: ${lead.notes}` : '',
-    ].filter(Boolean).join(' | ') || 'Synced from Click Contacts',
+    message: _buildSummaryLine(lead) || 'Synced from Click Contacts',
     person: {
       firstName: lead.firstName,
       lastName:  lead.lastName,
@@ -244,19 +275,15 @@ async function pushToFollowUpBoss(lead, creds) {
     } : {}),
   };
 
-  const resp = await fetch(FUB_EVENTS_URL, {
-    method: 'POST',
+  const { resp, data } = await _postJson(FUB_EVENTS_URL, {
     headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Basic ${auth}`,
+      Authorization: `Basic ${auth}`,
       'X-System': 'ClickSuite',
       'X-System-Key': 'click-contacts-v1',
     },
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(12000),
+    body: payload,
   });
 
-  const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     throw new Error(data?.errorMessage || data?.message || `Follow Up Boss API error (${resp.status})`);
   }
@@ -269,23 +296,159 @@ async function pushToFollowUpBoss(lead, creds) {
   };
 }
 
+async function pushToGoHighLevel(lead, creds) {
+  const accessToken = cleanStr(creds?.accessToken);
+  const locationId  = cleanStr(creds?.locationId);
+  if (!accessToken || !locationId) {
+    throw new Error('GoHighLevel requires both Private Integration Token and Location ID.');
+  }
+
+  const body = {
+    locationId,
+    firstName: lead.firstName,
+    lastName:  lead.lastName,
+    name:      lead.fullName,
+    ...(lead.email ? { email: lead.email } : {}),
+    ...(lead.phone ? { phone: lead.phone } : {}),
+    ...(lead.address ? { address1: lead.address } : {}),
+    ...(lead.city ? { city: lead.city } : {}),
+    ...(lead.state ? { state: lead.state } : {}),
+    ...(lead.zip ? { postalCode: lead.zip } : {}),
+    source: lead.source || 'Click Contacts',
+    tags: ['Click Contacts', lead.dealSide, lead.nicheId].filter(Boolean),
+  };
+
+  const { resp, data } = await _postJson(GHL_UPSERT_URL, {
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      Version: '2021-07-28',
+      Accept: 'application/json',
+    },
+    body,
+  });
+
+  if (!resp.ok) {
+    throw new Error(data?.message || data?.msg || `GoHighLevel API error (${resp.status})`);
+  }
+  return {
+    ok: true,
+    provider: 'gohighlevel',
+    remoteId: data?.contact?.id || data?.id || null,
+    statusCode: resp.status,
+    message: `Upserted ${lead.fullName} in GoHighLevel`,
+  };
+}
+
+async function pushToKvCore(lead, creds) {
+  const apiToken = cleanStr(creds?.apiToken);
+  if (!apiToken) throw new Error('kvCORE / BoldTrail API token is not configured.');
+
+  const body = {
+    first_name: lead.firstName,
+    last_name:  lead.lastName,
+    ...(lead.email ? { email: lead.email } : {}),
+    ...(lead.phone ? { cell_phone: lead.phone } : {}),
+    source: lead.source || 'Click Contacts',
+    notes:  _buildSummaryLine(lead) || 'Synced from Click Contacts',
+  };
+
+  const { resp, data } = await _postJson(KVCORE_CONTACTS_URL, {
+    headers: { Authorization: `Bearer ${apiToken}` },
+    body,
+  });
+
+  if (!resp.ok) {
+    throw new Error(data?.message || data?.error || `kvCORE API error (${resp.status})`);
+  }
+  return {
+    ok: true,
+    provider: 'kvcore',
+    remoteId: data?.id || data?.data?.id || null,
+    statusCode: resp.status,
+    message: `Synced ${lead.fullName} to kvCORE / BoldTrail`,
+  };
+}
+
+async function pushToLofty(lead, creds) {
+  const apiKey = cleanStr(creds?.apiKey);
+  if (!apiKey) throw new Error('Lofty / Chime API key is not configured.');
+
+  const authHeader = /^Bearer\s+/i.test(apiKey) ? apiKey : `token ${apiKey}`;
+  const body = {
+    firstName: lead.firstName,
+    lastName:  lead.lastName,
+    ...(lead.email ? { emails: [lead.email] } : {}),
+    ...(lead.phone ? { phones: [lead.phone] } : {}),
+    ...(lead.address || lead.city ? {
+      addresses: [{
+        street: lead.address,
+        city: lead.city,
+        state: lead.state,
+        zip: lead.zip,
+      }],
+    } : {}),
+    source: lead.source || 'Click Contacts',
+    tags:   ['Click Contacts', lead.dealSide, lead.nicheId].filter(Boolean),
+    note:   _buildSummaryLine(lead) || undefined,
+  };
+
+  const { resp, data } = await _postJson(LOFTY_LEADS_URL, {
+    headers: { Authorization: authHeader },
+    body,
+  });
+
+  if (!resp.ok) {
+    throw new Error(data?.message || data?.error || `Lofty API error (${resp.status})`);
+  }
+  return {
+    ok: true,
+    provider: 'lofty',
+    remoteId: data?.leadId || data?.id || null,
+    statusCode: resp.status,
+    message: `Synced ${lead.fullName} to Lofty`,
+  };
+}
+
+async function pushToPipedrive(lead, creds) {
+  const apiToken = cleanStr(creds?.apiToken);
+  if (!apiToken) throw new Error('Pipedrive API token is not configured.');
+
+  const body = {
+    name: lead.fullName,
+    ...(lead.email ? { email: [{ value: lead.email, primary: true, label: 'work' }] } : {}),
+    ...(lead.phone ? { phone: [{ value: lead.phone, primary: true, label: 'mobile' }] } : {}),
+  };
+
+  const { resp, data } = await _postJson(PIPEDRIVE_PERSONS_URL, {
+    headers: { 'x-api-token': apiToken },
+    body,
+  });
+
+  if (!resp.ok || data?.success === false) {
+    throw new Error(data?.error || data?.message || `Pipedrive API error (${resp.status})`);
+  }
+  return {
+    ok: true,
+    provider: 'pipedrive',
+    remoteId: data?.data?.id || null,
+    statusCode: resp.status,
+    message: `Created Pipedrive contact ${lead.fullName}`,
+  };
+}
+
 async function pushToWebhook(lead, creds, callerEmail) {
   const url    = assertSafeHttpsUrl(creds?.webhookUrl || '', 'Webhook URL');
   const secret = cleanStr(creds?.webhookSecret);
 
-  const resp = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(secret ? { 'X-Webhook-Secret': secret } : {}),
-    },
-    body: JSON.stringify({
+  const { resp } = await _postJson(url, {
+    headers: secret ? { 'X-Webhook-Secret': secret } : {},
+    body: {
+      schemaVersion: SCHEMA_VERSION,
       event: 'click_contacts.lead_sync',
       exportedBy: callerEmail,
       exportedAt: new Date().toISOString(),
       lead,
-    }),
-    signal: AbortSignal.timeout(12000),
+    },
   });
 
   if (!resp.ok) {
@@ -304,6 +467,10 @@ const CRM_DISPATCH = {
   hubspot:      pushToHubSpot,
   salesforce:   pushToSalesforce,
   followupboss: pushToFollowUpBoss,
+  gohighlevel:  pushToGoHighLevel,
+  kvcore:       pushToKvCore,
+  lofty:        pushToLofty,
+  pipedrive:    pushToPipedrive,
   webhook:      pushToWebhook,
 };
 
@@ -322,6 +489,23 @@ function sanitizeCrmDocSummary(docData = {}) {
       configured: Boolean(cleanStr(docData.followupboss?.apiKey)),
       preview: maskSecret(docData.followupboss?.apiKey),
     },
+    gohighlevel: {
+      configured: Boolean(cleanStr(docData.gohighlevel?.accessToken) && cleanStr(docData.gohighlevel?.locationId)),
+      locationId: cleanStr(docData.gohighlevel?.locationId),
+      preview: maskSecret(docData.gohighlevel?.accessToken),
+    },
+    kvcore: {
+      configured: Boolean(cleanStr(docData.kvcore?.apiToken)),
+      preview: maskSecret(docData.kvcore?.apiToken),
+    },
+    lofty: {
+      configured: Boolean(cleanStr(docData.lofty?.apiKey)),
+      preview: maskSecret(docData.lofty?.apiKey),
+    },
+    pipedrive: {
+      configured: Boolean(cleanStr(docData.pipedrive?.apiToken)),
+      preview: maskSecret(docData.pipedrive?.apiToken),
+    },
     webhook: {
       configured: Boolean(cleanStr(docData.webhook?.webhookUrl)),
       webhookUrl: cleanStr(docData.webhook?.webhookUrl),
@@ -332,6 +516,7 @@ function sanitizeCrmDocSummary(docData = {}) {
 }
 
 module.exports = {
+  SCHEMA_VERSION,
   CRM_DISPATCH,
   assertSafeHttpsUrl,
   normalizeLeadPayload,
