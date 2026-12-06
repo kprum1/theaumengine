@@ -31,7 +31,7 @@ The SendGrid → Resend email migration is **50% done**. DNS records are set in 
 
 ### What's Done ✅
 - Resend account: `kprum1@gmail.com` at resend.com
-- Resend API key: stored in `functions/.env` as `RESEND_API_KEY=re_6Bxb8kS1_8juYtMBUs8Y3pozVe6j3vibL`
+- Resend API key: stored in `functions/.env` as `RESEND_API_KEY=[REDACTED_RESEND_KEY — see functions/.env]`
 - Domain added to Resend: `theaumengine.com`
 - DNS records added in Squarespace (theaumengine.com → DNS Settings → Custom Records):
   - TXT `resend._domainkey` → `p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNAD...` (DKIM)
@@ -52,7 +52,7 @@ The SendGrid → Resend email migration is **50% done**. DNS records are set in 
 cd /Users/kosalprum/Documents/AdvDiamondMining/functions && npm install
 
 # 3. Update functions/.env — add this line:
-RESEND_API_KEY=re_6Bxb8kS1_8juYtMBUs8Y3pozVe6j3vibL
+RESEND_API_KEY=[REDACTED_RESEND_KEY — see functions/.env]
 
 # 4. Swap functions/index.js (see code changes below)
 # 5. Deploy functions
