@@ -52,6 +52,11 @@ const admin  = require('firebase-admin');
 const https  = require('https');
 const path   = require('path');
 const { extractArcgisLatLng } = require('./lib/gis_geo');
+const {
+  extractHennepinParcelSpecs,
+  formatPropertySpecSignals,
+  mergePropertySignals,
+} = require('../functions/lib/property_specs');
 
 const KEY = path.join(__dirname, 'serviceAccountKey.json');
 admin.initializeApp({ credential: admin.credential.cert(require(KEY)) });
@@ -82,13 +87,16 @@ const GIS_HOST  = 'gis.hennepin.us';
 const GIS_PATH  = '/arcgis/rest/services/HennepinData/LAND_PROPERTY/MapServer/1/query';
 const PAGE_SIZE = 1000;   // Max 2000 per API docs — use 1000 to be safe
 
-// Fields we request
+// Fields we request (100% free public county assessor parcel attributes)
 const OUT_FIELDS = [
   'PID', 'OWNER_NM', 'TAXPAYER_NM', 'TAXPAYER_NM_1',
   'MAILING_MUNIC_NM', 'ZIP_CD',
-  'MKT_VAL_TOT', 'SALE_PRICE', 'SALE_DATE',
-  'HOUSE_NO', 'STREET_NM', 'BUILD_YR',
+  'MKT_VAL_TOT', 'LAND_MV1', 'BLDG_MV1',
+  'TAX_TOT', 'EARLIEST_DELQ_YR',
+  'SALE_PRICE', 'SALE_DATE', 'SALE_CODE_NAME',
+  'HOUSE_NO', 'STREET_NM', 'BUILD_YR', 'PARCEL_AREA',
   'HMSTD_CD1', 'PR_TYP_NM1',
+  'SCHOOL_DIST_NO', 'ABBREV_ADDN_NM',
 ].join(',');
 
 // ── Skip patterns — non-individual owners ─────────────────────────────────────
@@ -245,6 +253,7 @@ function buildLead(record) {
   const homeValue  = record.MKT_VAL_TOT || 0;
   const salePrice  = record.SALE_PRICE  || 0;
   const coords     = extractArcgisLatLng(record._geometry);
+  const parcelSpecs = extractHennepinParcelSpecs(record);
 
   // AUM scoring signals
   const fitScore = homeValue >= 5000000 ? 95
@@ -252,6 +261,13 @@ function buildLead(record) {
     : homeValue >= 2000000 ? 82
     : homeValue >= 1500000 ? 76
     : 70;
+
+  const baseSignals = [
+    `🏡 ${fmtVal(homeValue)} home in ${city2}`,
+    homeValue >= 2000000 ? '💎 Ultra-High Net Worth property' : '💰 High Net Worth property',
+    salePrice > 0 ? `📋 Purchased at ${fmtVal(salePrice)}` : '📋 Long-term owner of record',
+    record.BUILD_YR ? `🏗️ Property built ${record.BUILD_YR}` : null,
+  ].filter(Boolean);
 
   return {
     // Identity
@@ -269,13 +285,14 @@ function buildLead(record) {
     zip:         (record.ZIP_CD || '').trim(),
     ...(coords ? { lat: coords.lat, lng: coords.lng } : {}),
 
-    // Property
+    // Property (canonical free county GIS specs)
     propertyAddress,
     propertyPid:   record.PID || '',
     homeValue,
     salePrice,
-    buildYear:     record.BUILD_YR || '',
-    propertyType:  (record.PR_TYP_NM1 || '').trim(),
+    buildYear:     parcelSpecs.buildYear || record.BUILD_YR || '',
+    propertyType:  parcelSpecs.propertyType || (record.PR_TYP_NM1 || '').trim(),
+    ...parcelSpecs,
 
     // Scoring
     fitScore,
@@ -298,12 +315,10 @@ function buildLead(record) {
     enrichmentStatus: 'pending',
 
     // Signals for the drawer — shows advisor WHY this person is a target
-    signals: [
-      `🏡 ${fmtVal(homeValue)} home in ${city2}`,
-      homeValue >= 2000000 ? '💎 Ultra-High Net Worth property' : '💰 High Net Worth property',
-      salePrice > 0 ? `📋 Purchased at ${fmtVal(salePrice)}` : '📋 Long-term owner of record',
-      record.BUILD_YR ? `🏗️ Property built ${record.BUILD_YR}` : null,
-    ].filter(Boolean),
+    signals: mergePropertySignals(
+      baseSignals,
+      formatPropertySpecSignals(parcelSpecs, { homeValue, city: city2 })
+    ),
 
     tags: ['🏡 Property-Backed HNW'],
 

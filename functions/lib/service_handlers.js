@@ -147,8 +147,8 @@ async function syncLead({ repo, caller, data }) {
   }
 }
 
-async function enrichLead({ repo, caller, data }) {
-  const { masterLeadId, force } = data || {};
+async function enrichLead({ repo, env = process.env, caller, data }) {
+  const { masterLeadId, force, includePropertyDetails } = data || {};
   if (!masterLeadId || typeof masterLeadId !== 'string') {
     throw _serviceError('invalid-argument', 'masterLeadId is required.');
   }
@@ -160,7 +160,18 @@ async function enrichLead({ repo, caller, data }) {
   }
 
   const isOperator = repo.isOperatorEmail(caller.email);
-  if (leadData.email && leadData.phone && !(force && isOperator)) {
+  const isPropertyLead = Boolean(
+    leadData.propertyAddress || leadData.address || leadData.propertyPid || leadData.vertical === 'real_estate'
+  );
+  const hasPropertyProvider = Boolean(
+    isConfiguredSecret(env.BATCHDATA_API_KEY) ||
+    isConfiguredSecret(env.REALESTATEAPI_KEY) ||
+    isConfiguredSecret(env.RENTCAST_API_KEY)
+  );
+  const wantPropertyDetails = includePropertyDetails !== false && isPropertyLead;
+  const needsPropertyDetails = wantPropertyDetails && hasPropertyProvider && (!leadData.sqft || (force && isOperator));
+
+  if (leadData.email && leadData.phone && !needsPropertyDetails && !(force && isOperator)) {
     return {
       ok: true,
       updated: false,
@@ -169,12 +180,25 @@ async function enrichLead({ repo, caller, data }) {
         email: leadData.email,
         phone: leadData.phone,
         linkedInUrl: leadData.linkedInUrl || '',
+        ...(leadData.sqft ? { sqft: leadData.sqft } : {}),
+        ...(leadData.beds ? { beds: leadData.beds } : {}),
+        ...(leadData.baths ? { baths: leadData.baths } : {}),
+        ...(leadData.lotAcres ? { lotAcres: leadData.lotAcres } : {}),
+        ...(leadData.buildYear ? { buildYear: leadData.buildYear } : {}),
       },
       providers: [],
     };
   }
 
-  const result = await enrichLeadRecord(leadData);
+  const result = await enrichLeadRecord(leadData, {
+    apolloKey: env.APOLLO_API_KEY,
+    pdlKey: env.PDL_API_KEY,
+    batchDataKey: env.BATCHDATA_API_KEY,
+    realEstateApiKey: env.REALESTATEAPI_KEY,
+    rentCastKey: env.RENTCAST_API_KEY,
+    includePropertyDetails: wantPropertyDetails,
+    forcePropertyDetails: Boolean(force && isOperator && wantPropertyDetails),
+  });
   if (result.updated && result.patch) {
     await repo.patchMasterLead(masterLeadId, result.patch);
     await repo.logAudit('lead_enriched', {

@@ -76,8 +76,9 @@ function resolveClickContactsFromEmail(env = process.env) {
 const INTEGRATION_KEY_SPECS = [
   { key: 'PDL_API_KEY', group: 'Enrichment', kind: 'secret', required: true, note: 'Primary waterfall contact enrichment' },
   { key: 'APOLLO_API_KEY', group: 'Enrichment', kind: 'secret', required: true, note: 'B2B enrichment (replace expired 401 key)' },
-  { key: 'BATCHDATA_API_KEY', group: 'Skip-Trace (Optional)', kind: 'secret', required: false, note: 'Primary residential skip-trace (1,362 Carver deeds)' },
-  { key: 'REALESTATEAPI_KEY', group: 'Skip-Trace (Optional)', kind: 'secret', required: false, note: 'Fallback residential skip-trace' },
+  { key: 'BATCHDATA_API_KEY', group: 'Skip-Trace & Property Details (Optional)', kind: 'secret', required: false, note: 'Primary residential skip-trace + property specs (sqft/beds/baths/equity)' },
+  { key: 'REALESTATEAPI_KEY', group: 'Skip-Trace & Property Details (Optional)', kind: 'secret', required: false, note: 'Fallback residential skip-trace + property specs (sqft/beds/baths/equity)' },
+  { key: 'RENTCAST_API_KEY', group: 'Property Details (Optional)', kind: 'secret', required: false, note: 'Lightweight property attributes fallback (living sqft, beds, baths, lot size, tax)' },
   { key: 'GOOGLE_MAPS_API_KEY', group: 'Google Stack', kind: 'secret', required: true, note: 'Maps & Street View previews' },
   { key: 'GEMINI_API_KEY', group: 'Google Stack', kind: 'secret', required: true, note: 'Deal Extractor & Local Ad Copy' },
   { key: 'GOOGLE_ADS_DEVELOPER_TOKEN', group: 'Google Ads API (Optional)', kind: 'secret', required: false, note: 'Google Ads Data Manager API developer token' },
@@ -115,6 +116,11 @@ function getIntegrationReadinessReport(env = process.env) {
   }));
 
   const byKey = Object.fromEntries(checks.map(c => [c.key, c.configured]));
+  const propertyDetailProviders = [
+    byKey.BATCHDATA_API_KEY ? 'batchdata' : null,
+    byKey.REALESTATEAPI_KEY ? 'realestateapi' : null,
+    byKey.RENTCAST_API_KEY ? 'rentcast' : null,
+  ].filter(Boolean);
 
   const capabilities = {
     enrichmentWaterfall: {
@@ -124,6 +130,8 @@ function getIntegrationReadinessReport(env = process.env) {
       skipTraceProvider: byKey.BATCHDATA_API_KEY
         ? (byKey.REALESTATEAPI_KEY ? 'batchdata+realestateapi' : 'batchdata')
         : (byKey.REALESTATEAPI_KEY ? 'realestateapi' : 'none'),
+      propertyDetails: propertyDetailProviders.length > 0,
+      propertyDetailsProvider: propertyDetailProviders.length ? propertyDetailProviders.join('+') : 'gis_only',
     },
     googleStack: {
       mapsStreetView: byKey.GOOGLE_MAPS_API_KEY,

@@ -67,6 +67,12 @@ async function extractDealFromNotesWithGemini({ notes, prospect = {}, apiKey, mo
     prospect.propertyAddress ? `Property: ${prospect.propertyAddress}` : null,
     prospect.city ? `Location: ${[prospect.city, prospect.state].filter(Boolean).join(', ')}` : null,
     prospect.homeValue ? `Assessed/Est Value: $${Number(prospect.homeValue).toLocaleString()}` : null,
+    prospect.sqft ? `Living Area: ${Number(prospect.sqft).toLocaleString()} sq ft` : null,
+    (prospect.beds || prospect.baths) ? `Beds/Baths: ${[prospect.beds ? `${prospect.beds} bd` : null, prospect.baths ? `${prospect.baths} ba` : null].filter(Boolean).join(' / ')}` : null,
+    (prospect.buildYear || prospect.yearBuilt) ? `Year Built: ${prospect.buildYear || prospect.yearBuilt}` : null,
+    prospect.lotAcres ? `Lot Size: ${prospect.lotAcres} acres` : null,
+    prospect.salePrice ? `Last Sale: $${Number(prospect.salePrice).toLocaleString()}${prospect.saleDate ? ` (${prospect.saleDate})` : ''}` : null,
+    prospect.estimatedEquity ? `Est. Equity: $${Number(prospect.estimatedEquity).toLocaleString()}${prospect.equityPercent ? ` (${prospect.equityPercent}%)` : ''}` : null,
     prospect.coOwner ? `Known Co-Owner: ${prospect.coOwner}` : null,
     prospect.dealSide ? `Current Side: ${prospect.dealSide}` : null,
   ].filter(Boolean).join('\n');

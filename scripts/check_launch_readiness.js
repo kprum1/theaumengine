@@ -117,6 +117,16 @@ async function runLiveProbes(env) {
     }));
   }
 
+  if (isConfiguredSecret(env.RENTCAST_API_KEY)) {
+    probes.push(_safeProbe('rentcast', async () => {
+      const r = await fetch('https://api.rentcast.io/v1/properties?address=000%20Nonexistent%20Probe%20Rd%2C%20Wayzata%2C%20MN%2055391', {
+        headers: { 'X-Api-Key': env.RENTCAST_API_KEY.trim(), Accept: 'application/json' },
+        signal: AbortSignal.timeout(8000),
+      });
+      return { httpStatus: r.status, healthy: r.status === 200 || r.status === 404 };
+    }));
+  }
+
   return Promise.all(probes);
 }
 

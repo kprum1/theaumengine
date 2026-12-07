@@ -275,6 +275,7 @@ function createFirestoreRepository(db, { operatorAllowlist = DEFAULT_OPERATOR_AL
       };
     }
 
+    const { PROPERTY_SPEC_FIELDS } = require('./property_specs');
     const SEARCH_SELECT_FIELDS = [
       'firstName', 'lastName', 'fullName', 'email', 'phone',
       'propertyAddress', 'address', 'city', 'state', 'zip',
@@ -282,7 +283,8 @@ function createFirestoreRepository(db, { operatorAllowlist = DEFAULT_OPERATOR_AL
       'niche', 'nicheId', 'reNicheId', 'dealSide', 'propertyPid',
       'homeValue', 'estimatedAUM', 'assets', 'vertical', 'verticals',
       'priorityScore', 'fitScore', 'timingScore', 'status', 'enrichmentStatus',
-      'lat', 'lng', 'coordsApproximate', 'title', 'source',
+      'lat', 'lng', 'coordsApproximate', 'title', 'source', 'signals',
+      ...PROPERTY_SPEC_FIELDS,
     ];
 
     const PAGE_SIZE = 1000;

@@ -2,11 +2,20 @@
 
 const dns = require('dns').promises;
 const { isConfiguredSecret } = require('./lib/env_config');
+const {
+  normalizePropertySpecs,
+  formatPropertySpecSignals,
+  mergePropertySignals,
+  hasCorePropertySpecs,
+} = require('./lib/property_specs');
 
-const APOLLO_URL       = 'https://api.apollo.io/v1/people/match';
-const PDL_URL          = 'https://api.peopledatalabs.com/v5/person/enrich';
-const BATCHDATA_URL    = 'https://api.batchdata.com/api/v1/property/skip-trace';
-const REALESTATEAPI_URL = 'https://api.realestateapi.com/v2/SkipTrace';
+const APOLLO_URL             = 'https://api.apollo.io/v1/people/match';
+const PDL_URL                = 'https://api.peopledatalabs.com/v5/person/enrich';
+const BATCHDATA_URL          = 'https://api.batchdata.com/api/v1/property/skip-trace';
+const BATCHDATA_PROP_URL     = 'https://api.batchdata.com/api/v1/property/lookup/all-attributes';
+const REALESTATEAPI_URL      = 'https://api.realestateapi.com/v2/SkipTrace';
+const REALESTATEAPI_PROP_URL = 'https://api.realestateapi.com/v2/PropertyDetail';
+const RENTCAST_PROP_URL      = 'https://api.rentcast.io/v1/properties';
 
 const _mxCache = new Map();
 
@@ -392,10 +401,245 @@ async function enrichWithSkipTrace(lead, options = {}) {
   };
 }
 
+function _extractBatchDataPropertySpecs(prop = {}, fallbackHomeValue = null) {
+  const bldg  = prop.building  && typeof prop.building  === 'object' ? prop.building  : {};
+  const lot   = prop.lot       && typeof prop.lot       === 'object' ? prop.lot       : {};
+  const val   = prop.valuation && typeof prop.valuation === 'object' ? prop.valuation : {};
+  const lien  = prop.openLien  && typeof prop.openLien  === 'object' ? prop.openLien  : {};
+  const tax   = prop.tax       && typeof prop.tax       === 'object' ? prop.tax       : {};
+  const intel = prop.intel     && typeof prop.intel     === 'object' ? prop.intel     : {};
+  const owner = prop.owner     && typeof prop.owner     === 'object' ? prop.owner     : {};
+  const deed  = Array.isArray(prop.deedHistory) && prop.deedHistory[0] ? prop.deedHistory[0] : {};
+  const assess = prop.assessment && typeof prop.assessment === 'object' ? prop.assessment : {};
+
+  return normalizePropertySpecs({
+    sqft: bldg.totalBuildingAreaSquareFeet ?? bldg.livingAreaSquareFeet ?? bldg.calculatedAreaSquareFeet ?? prop.livingAreaSquareFeet,
+    beds: bldg.bedroomCount ?? prop.bedroomCount,
+    baths: bldg.bathroomCount ?? bldg.calculatedBathroomCount ?? prop.bathroomCount,
+    stories: bldg.storyCount ?? prop.storyCount,
+    garageSpaces: bldg.garageParkingSpaceCount ?? prop.garageParkingSpaceCount,
+    buildYear: bldg.yearBuilt ?? prop.yearBuilt,
+    lotSqFt: lot.lotSizeSquareFeet ?? prop.lotSizeSquareFeet,
+    lotAcres: lot.lotSizeAcres ?? prop.lotSizeAcres,
+    propertyType: prop.general?.propertyTypeCategory ?? prop.general?.propertyTypeDetail ?? prop.propertyType,
+    landValue: assess.landMarketValue ?? assess.assessedLandValue,
+    buildingValue: assess.improvementMarketValue ?? assess.assessedImprovementValue,
+    annualTax: tax.taxAmount,
+    taxDelinquentYear: tax.taxDelinquentYear,
+    salePrice: intel.lastSoldPrice ?? deed.salePrice ?? prop.sale?.lastSale?.price,
+    saleDate: intel.lastSoldDate ?? deed.saleDate ?? prop.sale?.lastSale?.saleDate,
+    saleDeedType: deed.documentType ?? prop.sale?.lastSale?.documentType,
+    ownerOccupied: typeof owner.ownerOccupied === 'boolean' ? owner.ownerOccupied : undefined,
+    subdivision: prop.legal?.subdivisionName ?? prop.subdivision,
+    schoolDistrict: prop.demographics?.schoolDistrict ?? prop.schoolDistrict,
+    avmValue: val.estimatedValue ?? prop.estimatedValue,
+    estimatedEquity: val.equityCurrentEstimatedBalance ?? prop.estimatedEquity,
+    equityPercent: val.equityPercent ?? prop.equityPercent,
+    openMortgageBalance: lien.totalOpenLienBalance ?? prop.openMortgageBalance,
+    homeValue: fallbackHomeValue,
+    propertyDetailsSource: 'batchdata',
+  });
+}
+
+function _extractRealEstateApiPropertySpecs(d = {}, fallbackHomeValue = null) {
+  const info  = d.propertyInfo && typeof d.propertyInfo === 'object' ? d.propertyInfo : {};
+  const tax   = d.taxInfo      && typeof d.taxInfo      === 'object' ? d.taxInfo      : {};
+  const lot   = d.lotInfo      && typeof d.lotInfo      === 'object' ? d.lotInfo      : {};
+  const sale  = Array.isArray(d.saleHistory) && d.saleHistory[0] ? d.saleHistory[0] : {};
+
+  return normalizePropertySpecs({
+    sqft: info.livingSquareFeet ?? info.buildingSquareFeet ?? d.squareFeet ?? d.livingSquareFeet,
+    beds: info.bedrooms ?? d.bedrooms,
+    baths: info.bathrooms ?? d.bathrooms,
+    stories: info.stories ?? d.stories,
+    garageSpaces: info.parkingSpaces ?? info.garageSpaces ?? d.parkingSpaces,
+    buildYear: info.yearBuilt ?? d.yearBuilt,
+    lotSqFt: info.lotSquareFeet ?? lot.lotSquareFeet ?? d.lotSquareFeet,
+    lotAcres: lot.lotAcres ?? d.lotAcres,
+    propertyType: d.propertyType ?? info.propertyUse,
+    landValue: tax.landValue ?? d.landValue,
+    buildingValue: tax.improvementValue ?? d.improvementValue,
+    annualTax: tax.taxAmount ?? d.taxAmount,
+    taxDelinquentYear: tax.taxDelinquentYear,
+    salePrice: d.lastSalePrice ?? sale.saleAmount,
+    saleDate: d.lastSaleDate ?? sale.saleDate,
+    saleDeedType: sale.documentType,
+    ownerOccupied: typeof d.ownerOccupied === 'boolean' ? d.ownerOccupied : undefined,
+    subdivision: lot.subdivision ?? d.subdivision,
+    avmValue: d.estimatedValue ?? d.avm,
+    estimatedEquity: d.estimatedEquity,
+    equityPercent: d.equityPercent,
+    openMortgageBalance: d.openMortgageBalance ?? d.estimatedMortgageBalance,
+    homeValue: fallbackHomeValue,
+    propertyDetailsSource: 'realestateapi',
+  });
+}
+
+function _extractRentCastPropertySpecs(rec = {}, fallbackHomeValue = null) {
+  const features = rec.features && typeof rec.features === 'object' ? rec.features : {};
+  let annualTax = null;
+  if (rec.propertyTaxes && typeof rec.propertyTaxes === 'object') {
+    const years = Object.keys(rec.propertyTaxes).sort().reverse();
+    if (years.length && rec.propertyTaxes[years[0]]?.total) {
+      annualTax = rec.propertyTaxes[years[0]].total;
+    }
+  }
+  let landValue = null;
+  let buildingValue = null;
+  if (rec.taxAssessments && typeof rec.taxAssessments === 'object') {
+    const years = Object.keys(rec.taxAssessments).sort().reverse();
+    if (years.length) {
+      landValue = rec.taxAssessments[years[0]]?.land ?? null;
+      buildingValue = rec.taxAssessments[years[0]]?.improvements ?? null;
+    }
+  }
+
+  return normalizePropertySpecs({
+    sqft: rec.squareFootage,
+    beds: rec.bedrooms,
+    baths: rec.bathrooms,
+    stories: features.floorCount,
+    garageSpaces: features.garageSpaces,
+    buildYear: rec.yearBuilt,
+    lotSqFt: rec.lotSize,
+    propertyType: rec.propertyType,
+    landValue,
+    buildingValue,
+    annualTax,
+    salePrice: rec.lastSalePrice,
+    saleDate: rec.lastSaleDate,
+    ownerOccupied: typeof rec.ownerOccupied === 'boolean' ? rec.ownerOccupied : undefined,
+    subdivision: rec.subdivision,
+    homeValue: fallbackHomeValue,
+    propertyDetailsSource: 'rentcast',
+  });
+}
+
 /**
- * Enrich a single lead record with Apollo.io + People Data Labs + residential Skip-Trace.
+ * Property-attributes enrichment waterfall (living sq ft, beds, baths, lot size,
+ * year built, equity, open mortgage, annual tax) via:
+ *   BatchData Property Lookup -> RealEstateAPI PropertyDetail -> RentCast.
+ * Automatically skipped with zero outbound requests when no provider key is
+ * configured or when the lead has no street address.
+ */
+async function enrichPropertyDetails(lead, options = {}) {
+  const rawBatchDataKey     = cleanStr(options.batchDataKey     ?? process.env.BATCHDATA_API_KEY);
+  const rawRealEstateApiKey = cleanStr(options.realEstateApiKey ?? process.env.REALESTATEAPI_KEY);
+  const rawRentCastKey      = cleanStr(options.rentCastKey      ?? process.env.RENTCAST_API_KEY);
+  const batchDataKey        = isConfiguredSecret(rawBatchDataKey) ? rawBatchDataKey : '';
+  const realEstateApiKey    = isConfiguredSecret(rawRealEstateApiKey) ? rawRealEstateApiKey : '';
+  const rentCastKey         = isConfiguredSecret(rawRentCastKey) ? rawRentCastKey : '';
+
+  if (!batchDataKey && !realEstateApiKey && !rentCastKey) {
+    return { provider: 'property_details', matched: false, skipped: 'No property details API key configured', specs: {} };
+  }
+
+  const street = cleanStr(lead.propertyAddress || lead.address);
+  const city   = cleanStr(lead.city);
+  const state  = cleanStr(lead.state).toUpperCase();
+  const zip    = cleanStr(lead.zip);
+  if (!street || (!city && !state && !zip)) {
+    return { provider: 'property_details', matched: false, skipped: 'Missing property address for property lookup', specs: {} };
+  }
+
+  const misses = [];
+
+  if (batchDataKey) {
+    const resp = await fetch(BATCHDATA_PROP_URL, {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${batchDataKey}`,
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+      },
+      body: JSON.stringify({
+        requests: [{
+          address: { street, ...(city ? { city } : {}), ...(state ? { state } : {}), ...(zip ? { zip } : {}) },
+        }],
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+    const payload = await resp.json().catch(() => null);
+    const prop = payload?.results?.properties?.[0] || payload?.results?.data?.[0] || null;
+    if (resp.ok && prop) {
+      const specs = _extractBatchDataPropertySpecs(prop, lead.homeValue);
+      if (Object.keys(specs).some(k => k !== 'propertyDetailsSource')) {
+        return { provider: 'batchdata_property', matched: true, specs };
+      }
+    }
+    misses.push({ provider: 'batchdata_property', status: resp.status });
+  }
+
+  if (realEstateApiKey) {
+    const resp = await fetch(REALESTATEAPI_PROP_URL, {
+      method: 'POST',
+      headers: {
+        'x-api-key': realEstateApiKey,
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+      },
+      body: JSON.stringify({
+        address: [street, city, [state, zip].filter(Boolean).join(' ')].filter(Boolean).join(', '),
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+    const payload = await resp.json().catch(() => null);
+    const d = payload?.data || null;
+    if (resp.ok && d) {
+      const specs = _extractRealEstateApiPropertySpecs(d, lead.homeValue);
+      if (Object.keys(specs).some(k => k !== 'propertyDetailsSource')) {
+        return {
+          provider: 'realestateapi_property',
+          matched: true,
+          specs,
+          ...(misses.length ? { fallbackFrom: misses.map(m => m.provider).join(',') } : {}),
+        };
+      }
+    }
+    misses.push({ provider: 'realestateapi_property', status: resp.status });
+  }
+
+  if (rentCastKey) {
+    const fullAddr = [street, city, [state, zip].filter(Boolean).join(' ')].filter(Boolean).join(', ');
+    const qs = new URLSearchParams({ address: fullAddr });
+    const resp = await fetch(`${RENTCAST_PROP_URL}?${qs.toString()}`, {
+      method: 'GET',
+      headers: {
+        'X-Api-Key': rentCastKey,
+        'Accept': 'application/json',
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+    const payload = await resp.json().catch(() => null);
+    const rec = Array.isArray(payload) ? payload[0] : (payload && typeof payload === 'object' && !payload.error ? payload : null);
+    if (resp.ok && rec) {
+      const specs = _extractRentCastPropertySpecs(rec, lead.homeValue);
+      if (Object.keys(specs).some(k => k !== 'propertyDetailsSource')) {
+        return {
+          provider: 'rentcast_property',
+          matched: true,
+          specs,
+          ...(misses.length ? { fallbackFrom: misses.map(m => m.provider).join(',') } : {}),
+        };
+      }
+    }
+    misses.push({ provider: 'rentcast_property', status: resp.status });
+  }
+
+  return {
+    provider: misses.length ? misses[misses.length - 1].provider : 'property_details',
+    matched: false,
+    status: misses.length ? misses[misses.length - 1].status : null,
+    specs: {},
+  };
+}
+
+/**
+ * Enrich a single lead record with Apollo.io + People Data Labs + residential Skip-Trace
+ * + optional Property Details (living sq ft, beds, baths, lot size, equity).
  * Runs in credit-preserving order: Apollo first (when B2B signal exists),
- * then PDL, then residential skip-trace if property address exists and contact fields remain missing.
+ * then PDL, then residential skip-trace if property address exists and contact fields remain missing,
+ * and property details when `options.includePropertyDetails` is enabled and `sqft` is missing.
  * Supports address-only deeds (e.g. Carver County GIS) via skip-trace even when owner name is blank.
  */
 async function enrichLeadRecord(lead, options = {}) {
@@ -403,7 +647,9 @@ async function enrichLeadRecord(lead, options = {}) {
   const pdlKey           = options.pdlKey           ?? process.env.PDL_API_KEY       ?? '';
   const batchDataKey     = options.batchDataKey     ?? process.env.BATCHDATA_API_KEY ?? '';
   const realEstateApiKey = options.realEstateApiKey ?? process.env.REALESTATEAPI_KEY ?? '';
+  const rentCastKey      = options.rentCastKey      ?? process.env.RENTCAST_API_KEY  ?? '';
   const dryRun           = Boolean(options.dryRun);
+  const includePropertyDetails = Boolean(options.includePropertyDetails || options.forcePropertyDetails);
 
   if (isExplicitEntityName(lead.firstName, lead.lastName)) {
     return { updated: false, skipped: 'entity_or_invalid_name', fields: {}, providers: [] };
@@ -422,6 +668,7 @@ async function enrichLeadRecord(lead, options = {}) {
       hasApolloKey: isConfiguredSecret(apolloKey),
       hasPdlKey: isConfiguredSecret(pdlKey),
       hasSkipTraceKey: isConfiguredSecret(batchDataKey) || isConfiguredSecret(realEstateApiKey),
+      hasPropertyDetailsKey: isConfiguredSecret(batchDataKey) || isConfiguredSecret(realEstateApiKey) || isConfiguredSecret(rentCastKey),
       fields: {},
       providers: [],
     };
@@ -479,6 +726,25 @@ async function enrichLeadRecord(lead, options = {}) {
     }
   }
 
+  let propertySpecsPatch = {};
+  if (includePropertyDetails && hasAddressAnchor && (!hasCorePropertySpecs(lead) || options.forcePropertyDetails)) {
+    const propRes = await enrichPropertyDetails({ ...lead, ...fields }, {
+      batchDataKey,
+      realEstateApiKey,
+      rentCastKey,
+    }).catch(err => ({
+      provider: 'property_details', matched: false, error: err.message, specs: {},
+    }));
+    providers.push(propRes);
+    if (propRes.matched && propRes.specs && Object.keys(propRes.specs).length) {
+      propertySpecsPatch = {
+        ...propRes.specs,
+        propertyDetailsEnrichedAt: new Date().toISOString(),
+      };
+      Object.assign(fields, propertySpecsPatch);
+    }
+  }
+
   // Drop newly discovered emails whose domain fails DNS MX validation
   const origEmail = cleanStr(lead.email);
   if (fields.email && fields.email !== origEmail && !options.skipMx) {
@@ -488,15 +754,24 @@ async function enrichLeadRecord(lead, options = {}) {
     }
   }
 
-  const changed =
+  const contactChanged =
     fields.email !== origEmail ||
     fields.phone !== cleanStr(lead.phone) ||
     fields.linkedInUrl !== cleanStr(lead.linkedInUrl) ||
     fields.firstName !== cleanStr(lead.firstName) ||
     fields.lastName !== cleanStr(lead.lastName);
+  const propertyChanged = Object.keys(propertySpecsPatch).length > 0;
+  const changed = contactChanged || propertyChanged;
 
   const now = new Date().toISOString();
   const matchedSources = providers.filter(p => p.matched).map(p => p.provider);
+  const refreshedSignals = propertyChanged
+    ? mergePropertySignals(
+        lead.signals,
+        formatPropertySpecSignals(propertySpecsPatch, { homeValue: lead.homeValue, city: lead.city })
+      )
+    : null;
+
   const patch = {
     ...(fields.firstName && !cleanStr(lead.firstName) ? { firstName: fields.firstName } : {}),
     ...(fields.lastName && !cleanStr(lead.lastName) ? { lastName: fields.lastName } : {}),
@@ -505,8 +780,10 @@ async function enrichLeadRecord(lead, options = {}) {
     ...(fields.linkedInUrl ? { linkedInUrl: fields.linkedInUrl } : {}),
     ...(fields.title ? { title: fields.title } : {}),
     ...(fields.company ? { company: fields.company } : {}),
+    ...(propertyChanged ? propertySpecsPatch : {}),
+    ...(refreshedSignals ? { signals: refreshedSignals } : {}),
     ...(changed ? {
-      enrichmentStatus: 'enriched',
+      enrichmentStatus: (fields.email || fields.phone) ? 'enriched' : (lead.enrichmentStatus || 'enriched'),
       enrichedAt: now,
       enrichmentSources: [...new Set([...(lead.enrichmentSources || []), ...matchedSources])],
       'enrichment.personalEmail': fields.email || lead.enrichment?.personalEmail || null,
@@ -526,6 +803,7 @@ module.exports = {
   enrichWithApollo,
   enrichWithPDL,
   enrichWithSkipTrace,
+  enrichPropertyDetails,
   enrichLeadRecord,
   hasValidMx,
   isExplicitEntityName,
