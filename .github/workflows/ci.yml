@@ -1,0 +1,45 @@
+name: Click Contacts & AUM Backend CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: backend-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend-tests-and-guardrails:
+    name: Backend Syntax, Secret Hygiene & Regression Suites
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: functions/package-lock.json
+
+      - name: Verify no secret files are tracked in git
+        run: |
+          if git ls-files | grep -E '(^|/)(functions/\.env(\..*)?|serviceAccountKey\.json|scripts/config/(apollo|pdl|proxycurl|rocketreach|cognism)\.json)$'; then
+            echo "ERROR: Secret file detected in git index!"
+            exit 1
+          fi
+          echo "PASS: Zero secret files tracked in git."
+
+      - name: Install Cloud Functions dependencies
+        working-directory: functions
+        run: npm ci
+
+      - name: Run backend syntax & all 4 regression test suites
+        working-directory: functions
+        run: npm test
