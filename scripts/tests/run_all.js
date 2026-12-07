@@ -36,6 +36,7 @@ const suites = [
   'verify_google_and_qa.js',
   'verify_scale_crm_portable.js',
   'verify_sprint2_scale.js',
+  'verify_integrations_wiring.js',
 ];
 
 for (const suite of suites) {

@@ -3,11 +3,19 @@
 /**
  * Safe Launch & Credential Readiness Checker (NEVER prints secret values).
  * Reports configured vs missing/placeholder status for all external services
- * and Sprint 2 scale infrastructure.
+ * using the canonical functions/lib/env_config.js schema.
+ *
+ * Usage:
+ *   node scripts/check_launch_readiness.js
+ *   node scripts/check_launch_readiness.js --live-probe   (safe non-mutating API key auth ping)
  */
 
 const fs = require('fs');
 const path = require('path');
+const {
+  isConfiguredSecret,
+  getIntegrationReadinessReport,
+} = require('../functions/lib/env_config');
 
 function _parseEnv(filePath) {
   if (!fs.existsSync(filePath)) return {};
@@ -16,47 +24,115 @@ function _parseEnv(filePath) {
     const t = line.trim();
     if (!t || t.startsWith('#')) continue;
     const eq = t.indexOf('=');
-    if (eq > 0) map[t.slice(0, eq).trim()] = t.slice(eq + 1).trim();
+    if (eq > 0) {
+      const k = t.slice(0, eq).trim();
+      const v = t.slice(eq + 1).trim().replace(/^['"]|['"]$/g, '');
+      map[k] = v;
+    }
   }
   return map;
 }
 
-function _isRealValue(val) {
-  if (!val) return false;
-  return !/placeholder|replace_me|your_|example|changeme|todo/i.test(val);
+async function _safeProbe(name, fn) {
+  try {
+    const res = await fn();
+    return { service: name, ...res };
+  } catch (err) {
+    return { service: name, status: 'error', detail: err.message };
+  }
 }
 
-function main() {
-  const env = _parseEnv(path.resolve(__dirname, '../functions/.env'));
-  const checks = [
-    { key: 'PDL_API_KEY', group: 'Enrichment', required: 'Yes (Active Waterfall)' },
-    { key: 'APOLLO_API_KEY', group: 'Enrichment', required: 'Replace expired 401 key' },
-    { key: 'BATCHDATA_API_KEY', group: 'Skip-Trace (Optional)', required: 'For 1,362 Carver deeds' },
-    { key: 'REALESTATEAPI_KEY', group: 'Skip-Trace (Optional)', required: 'Alternative skip-trace' },
-    { key: 'GOOGLE_MAPS_API_KEY', group: 'Google Stack', required: 'Maps / Street View' },
-    { key: 'GEMINI_API_KEY', group: 'Google Stack', required: 'Deal Extractor & Ad Copy' },
-    { key: 'RESEND_API_KEY', group: 'Digest Email', required: 'Daily digest (rotate legacy history key)' },
-    { key: 'DIGEST_WORKER_SECRET', group: 'Scale Fan-Out', required: 'Required for Cloud Tasks / SQS worker' },
-    { key: 'CLICK_CONTRACTS_WEBHOOK_SECRET', group: 'Click Contracts', required: 'Shared HMAC secret w/ Kerby team' },
-    { key: 'STRIPE_SECRET_KEY', group: 'Billing', required: 'Replace placeholder before paid checkout' },
-    { key: 'STRIPE_WEBHOOK_SECRET', group: 'Billing', required: 'Replace placeholder before live webhooks' },
-    { key: 'STRIPE_PRICE_ID_CC_SOLO', group: 'Billing', required: 'Optional explicit Stripe Price ($500)' },
-    { key: 'STRIPE_PRICE_ID_CC_TEAM', group: 'Billing', required: 'Optional explicit Stripe Price ($1,250)' },
-  ];
+async function runLiveProbes(env) {
+  const probes = [];
 
-  const report = checks.map(c => ({
-    group: c.group,
-    key: c.key,
-    configured: _isRealValue(env[c.key]),
-    note: c.required,
-  }));
+  if (isConfiguredSecret(env.APOLLO_API_KEY)) {
+    probes.push(_safeProbe('apollo', async () => {
+      const r = await fetch('https://api.apollo.io/v1/auth/health', {
+        headers: { 'X-Api-Key': env.APOLLO_API_KEY.trim(), 'Cache-Control': 'no-cache' },
+        signal: AbortSignal.timeout(8000),
+      });
+      return { httpStatus: r.status, healthy: r.ok };
+    }));
+  }
 
-  console.log(JSON.stringify({
-    checkedAt: new Date().toISOString(),
-    readyCount: report.filter(r => r.configured).length,
-    pendingCount: report.filter(r => !r.configured).length,
-    checks: report,
-  }, null, 2));
+  if (isConfiguredSecret(env.RESEND_API_KEY)) {
+    probes.push(_safeProbe('resend', async () => {
+      const r = await fetch('https://api.resend.com/domains', {
+        headers: { Authorization: `Bearer ${env.RESEND_API_KEY.trim()}` },
+        signal: AbortSignal.timeout(8000),
+      });
+      const body = await r.json().catch(() => ({}));
+      const verifiedDomains = Array.isArray(body?.data)
+        ? body.data.filter(d => d.status === 'verified').map(d => d.name)
+        : [];
+      const isSendOnlyKey = (r.status === 400 || r.status === 401 || r.status === 403)
+        && /restricted|only send|permission/i.test(String(body?.message || ''));
+      return {
+        httpStatus: r.status,
+        healthy: r.ok || isSendOnlyKey,
+        ...(isSendOnlyKey ? { scope: 'send_only_key' } : {}),
+        verifiedDomains,
+      };
+    }));
+  }
+
+  if (isConfiguredSecret(env.GEMINI_API_KEY)) {
+    probes.push(_safeProbe('gemini', async () => {
+      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash?key=${encodeURIComponent(env.GEMINI_API_KEY.trim())}`, {
+        signal: AbortSignal.timeout(8000),
+      });
+      return { httpStatus: r.status, healthy: r.ok };
+    }));
+  }
+
+  if (isConfiguredSecret(env.GOOGLE_MAPS_API_KEY)) {
+    probes.push(_safeProbe('google_maps_streetview', async () => {
+      const r = await fetch(`https://maps.googleapis.com/maps/api/streetview/metadata?location=44.9778,-93.2650&key=${encodeURIComponent(env.GOOGLE_MAPS_API_KEY.trim())}`, {
+        signal: AbortSignal.timeout(8000),
+      });
+      const body = await r.json().catch(() => ({}));
+      return { httpStatus: r.status, apiStatus: body.status || null, healthy: r.ok && body.status === 'OK' };
+    }));
+  }
+
+  if (isConfiguredSecret(env.STRIPE_SECRET_KEY)) {
+    probes.push(_safeProbe('stripe', async () => {
+      const r = await fetch('https://api.stripe.com/v1/balance', {
+        headers: { Authorization: `Bearer ${env.STRIPE_SECRET_KEY.trim()}` },
+        signal: AbortSignal.timeout(8000),
+      });
+      const body = await r.json().catch(() => ({}));
+      return { httpStatus: r.status, healthy: r.ok, livemode: Boolean(body?.livemode) };
+    }));
+  }
+
+  if (isConfiguredSecret(env.PDL_API_KEY)) {
+    probes.push(_safeProbe('pdl', async () => {
+      const r = await fetch('https://api.peopledatalabs.com/v5/person/enrich?profile=linkedin.com/in/nonexistent-probe-check-000', {
+        headers: { 'X-Api-Key': env.PDL_API_KEY.trim(), Accept: 'application/json' },
+        signal: AbortSignal.timeout(8000),
+      });
+      // 404 means key authenticated cleanly and no match was found (0 credits consumed)
+      return { httpStatus: r.status, healthy: r.status === 200 || r.status === 404 };
+    }));
+  }
+
+  return Promise.all(probes);
 }
 
-main();
+async function main() {
+  const fileEnv = _parseEnv(path.resolve(__dirname, '../functions/.env'));
+  const mergedEnv = { ...fileEnv, ...process.env };
+  const report = getIntegrationReadinessReport(mergedEnv);
+
+  if (process.argv.includes('--live-probe')) {
+    report.liveProbes = await runLiveProbes(mergedEnv);
+  }
+
+  console.log(JSON.stringify(report, null, 2));
+}
+
+main().catch(err => {
+  console.error(err.message);
+  process.exit(1);
+});

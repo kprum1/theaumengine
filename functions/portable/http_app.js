@@ -6,6 +6,8 @@ const { verifyDigestWorkerSignature } = require('../lib/digest_dispatcher');
 const DEFAULT_ALLOW_ORIGINS = [
   'https://click-contacts.web.app',
   'https://click-contacts.firebaseapp.com',
+  'https://clickcontacts.com',
+  'https://www.clickcontacts.com',
   'https://theaumengine.web.app',
   'https://www.theaumengine.com',
 ];
@@ -166,6 +168,10 @@ function createPortableApp({ repo, verifyBearerToken, digestBatchHandler = null,
         result = await handlers.getStreetView({ repo, env, caller, data: parsedBody });
       } else if (cleanMethod === 'POST' && cleanPath === '/v1/google/ads-conversions') {
         result = await handlers.exportAds({ repo, env, caller, data: parsedBody });
+      } else if (cleanMethod === 'POST' && cleanPath === '/v1/click-contracts/handoff') {
+        result = await handlers.pushClickContractsHandoff({ repo, env, caller, data: parsedBody });
+      } else if ((cleanMethod === 'GET' || cleanMethod === 'POST') && cleanPath === '/v1/admin/readiness') {
+        result = await handlers.getIntegrationReadiness({ repo, env, caller });
       } else {
         return {
           status: 404,

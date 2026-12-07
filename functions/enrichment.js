@@ -1,6 +1,7 @@
 'use strict';
 
 const dns = require('dns').promises;
+const { isConfiguredSecret } = require('./lib/env_config');
 
 const APOLLO_URL       = 'https://api.apollo.io/v1/people/match';
 const PDL_URL          = 'https://api.peopledatalabs.com/v5/person/enrich';
@@ -134,7 +135,7 @@ function inferVerticalMeta(lead = {}) {
 }
 
 async function enrichWithApollo(lead, apiKey) {
-  if (!apiKey) return { provider: 'apollo', matched: false, skipped: 'APOLLO_API_KEY not configured' };
+  if (!isConfiguredSecret(apiKey)) return { provider: 'apollo', matched: false, skipped: 'APOLLO_API_KEY not configured' };
 
   const nicheId   = cleanStr(lead.nicheId).toLowerCase();
   const reNicheId = cleanStr(lead.reNicheId).toLowerCase();
@@ -206,7 +207,7 @@ async function enrichWithApollo(lead, apiKey) {
 }
 
 async function enrichWithPDL(lead, apiKey) {
-  if (!apiKey) return { provider: 'pdl', matched: false, skipped: 'PDL_API_KEY not configured' };
+  if (!isConfiguredSecret(apiKey)) return { provider: 'pdl', matched: false, skipped: 'PDL_API_KEY not configured' };
 
   const params = new URLSearchParams();
   if (cleanStr(lead.firstName)) params.set('first_name', cleanStr(lead.firstName));
@@ -282,8 +283,10 @@ function _pickPreferredPhone(phones = []) {
  * or REALESTATEAPI_KEY is configured in functions/.env or options.
  */
 async function enrichWithSkipTrace(lead, options = {}) {
-  const batchDataKey     = cleanStr(options.batchDataKey     ?? process.env.BATCHDATA_API_KEY);
-  const realEstateApiKey = cleanStr(options.realEstateApiKey ?? process.env.REALESTATEAPI_KEY);
+  const rawBatchDataKey     = cleanStr(options.batchDataKey     ?? process.env.BATCHDATA_API_KEY);
+  const rawRealEstateApiKey = cleanStr(options.realEstateApiKey ?? process.env.REALESTATEAPI_KEY);
+  const batchDataKey        = isConfiguredSecret(rawBatchDataKey) ? rawBatchDataKey : '';
+  const realEstateApiKey    = isConfiguredSecret(rawRealEstateApiKey) ? rawRealEstateApiKey : '';
 
   if (!batchDataKey && !realEstateApiKey) {
     return { provider: 'skiptrace', matched: false, skipped: 'No skip-trace API key configured' };
@@ -300,6 +303,7 @@ async function enrichWithSkipTrace(lead, options = {}) {
   const firstName = cleanStr(lead.firstName);
   const lastName  = cleanStr(lead.lastName);
 
+  let batchDataMiss = null;
   if (batchDataKey) {
     const reqObj = {
       address: { street, ...(city ? { city } : {}), ...(state ? { state } : {}), ...(zip ? { zip } : {}) },
@@ -319,28 +323,34 @@ async function enrichWithSkipTrace(lead, options = {}) {
     const entry   = payload?.results?.data?.[0];
     const persons = Array.isArray(entry?.persons) ? entry.persons : [];
     if (!resp.ok || !persons.length) {
-      return { provider: 'batchdata', matched: false, status: resp.status };
+      batchDataMiss = { provider: 'batchdata', matched: false, status: resp.status };
+    } else {
+      const matchedPerson = (firstName && lastName)
+        ? persons.find(per => isReturnedNameMatch(lead, per.firstName, per.lastName))
+        : persons.find(per => !isExplicitEntityName(per.firstName, per.lastName)) || persons[0];
+      if (!matchedPerson) {
+        batchDataMiss = { provider: 'batchdata', matched: false, rejected: 'name_mismatch' };
+      } else {
+        const phone = _pickPreferredPhone(Array.isArray(matchedPerson.phones) ? matchedPerson.phones : []);
+        const email = cleanStr(
+          typeof matchedPerson.emails?.[0] === 'string'
+            ? matchedPerson.emails[0]
+            : matchedPerson.emails?.[0]?.address
+        );
+        if (phone || email) {
+          return {
+            provider: 'batchdata',
+            matched: true,
+            firstName: cleanStr(matchedPerson.firstName),
+            lastName:  cleanStr(matchedPerson.lastName),
+            phone,
+            email,
+          };
+        }
+        batchDataMiss = { provider: 'batchdata', matched: false, status: resp.status };
+      }
     }
-    const matchedPerson = (firstName && lastName)
-      ? persons.find(per => isReturnedNameMatch(lead, per.firstName, per.lastName))
-      : persons.find(per => !isExplicitEntityName(per.firstName, per.lastName)) || persons[0];
-    if (!matchedPerson) {
-      return { provider: 'batchdata', matched: false, rejected: 'name_mismatch' };
-    }
-    const phone = _pickPreferredPhone(Array.isArray(matchedPerson.phones) ? matchedPerson.phones : []);
-    const email = cleanStr(
-      typeof matchedPerson.emails?.[0] === 'string'
-        ? matchedPerson.emails[0]
-        : matchedPerson.emails?.[0]?.address
-    );
-    return {
-      provider: 'batchdata',
-      matched: Boolean(phone || email),
-      firstName: cleanStr(matchedPerson.firstName),
-      lastName:  cleanStr(matchedPerson.lastName),
-      phone,
-      email,
-    };
+    if (!realEstateApiKey) return batchDataMiss;
   }
 
   const resp = await fetch(REALESTATEAPI_URL, {
@@ -362,11 +372,11 @@ async function enrichWithSkipTrace(lead, options = {}) {
   const payload = await resp.json().catch(() => null);
   const d = payload?.data;
   if (!resp.ok || !d) {
-    return { provider: 'realestateapi', matched: false, status: resp.status };
+    return { provider: 'realestateapi', matched: false, status: resp.status, ...(batchDataMiss ? { fallbackFrom: batchDataMiss } : {}) };
   }
   if (firstName && lastName && d.owner && (d.owner.firstName || d.owner.lastName)) {
     if (!isReturnedNameMatch(lead, d.owner.firstName, d.owner.lastName)) {
-      return { provider: 'realestateapi', matched: false, rejected: 'name_mismatch' };
+      return { provider: 'realestateapi', matched: false, rejected: 'name_mismatch', ...(batchDataMiss ? { fallbackFrom: batchDataMiss } : {}) };
     }
   }
   const phone = _pickPreferredPhone(Array.isArray(d.phones) ? d.phones : []);
@@ -378,6 +388,7 @@ async function enrichWithSkipTrace(lead, options = {}) {
     lastName:  cleanStr(d.owner?.lastName),
     phone,
     email,
+    ...(batchDataMiss ? { fallbackFrom: batchDataMiss.provider } : {}),
   };
 }
 
@@ -408,9 +419,9 @@ async function enrichLeadRecord(lead, options = {}) {
     return {
       updated: false,
       dryRun: true,
-      hasApolloKey: Boolean(apolloKey),
-      hasPdlKey: Boolean(pdlKey),
-      hasSkipTraceKey: Boolean(batchDataKey || realEstateApiKey),
+      hasApolloKey: isConfiguredSecret(apolloKey),
+      hasPdlKey: isConfiguredSecret(pdlKey),
+      hasSkipTraceKey: isConfiguredSecret(batchDataKey) || isConfiguredSecret(realEstateApiKey),
       fields: {},
       providers: [],
     };

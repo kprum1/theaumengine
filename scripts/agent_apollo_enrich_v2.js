@@ -62,12 +62,25 @@ const DELAY_MS    = parseInt(getArg('--delay') || '1300', 10);
 
 // ── Apollo config ─────────────────────────────────────────────────────
 function loadApiKey() {
-  if (process.env.APOLLO_API_KEY) return process.env.APOLLO_API_KEY;
+  if (process.env.APOLLO_API_KEY) return process.env.APOLLO_API_KEY.trim();
+  const envPath = path.join(__dirname, '..', 'functions', '.env');
+  if (fs.existsSync(envPath)) {
+    try {
+      const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
+      for (const line of lines) {
+        const m = line.match(/^\s*APOLLO_API_KEY\s*=\s*(.*)\s*$/);
+        if (m) {
+          const val = m[1].replace(/^['"]|['"]$/g, '').trim();
+          if (val && !/replace_me|placeholder/i.test(val)) return val;
+        }
+      }
+    } catch (_) {}
+  }
   const cfgPath = path.join(__dirname, 'config', 'apollo.json');
   if (fs.existsSync(cfgPath)) {
     try {
       const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-      if (cfg.apiKey) return cfg.apiKey;
+      if (cfg.apiKey) return cfg.apiKey.trim();
     } catch (_) {}
   }
   return null;

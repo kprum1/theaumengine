@@ -12,11 +12,17 @@ const {
   generateLocalAdCopyWithGemini,
   fetchStreetViewPreview,
   formatGoogleAdsDataManagerPayload,
+  uploadGoogleAdsConversions,
 } = require('../google_stack');
 const {
   verifyClickContractsSignature,
   normalizeClickContractsWebhookPayload,
+  sendClickContractsOutboundHandoff,
 } = require('../click_contracts');
+const {
+  isConfiguredSecret,
+  getIntegrationReadinessReport,
+} = require('./env_config');
 
 function _serviceError(code, message) {
   const err = new Error(message);
@@ -244,21 +250,112 @@ async function getStreetView({ repo, env, caller, data }) {
 }
 
 async function exportAds({ repo, env, caller, data }) {
-  const { handoffs, customerId, conversionActionMap } = data || {};
+  const { handoffs, customerId, conversionActionMap, upload = false, validateOnly = false } = data || {};
   let rows = Array.isArray(handoffs) ? handoffs : null;
   if (!rows) {
     const ca = await repo.getClickAnalytics(caller.uid);
     rows = ca.handoffs || [];
   }
+  const mergedActionMap = {
+    ...(env.GOOGLE_ADS_ACTION_HANDOFF ? { 'Sent to Click Contracts': env.GOOGLE_ADS_ACTION_HANDOFF } : {}),
+    ...(env.GOOGLE_ADS_ACTION_UNDER_CONTRACT ? { 'Under Contract': env.GOOGLE_ADS_ACTION_UNDER_CONTRACT } : {}),
+    ...(env.GOOGLE_ADS_ACTION_CLOSED ? { 'Closed': env.GOOGLE_ADS_ACTION_CLOSED } : {}),
+    ...(conversionActionMap || {}),
+  };
+  const resolvedCustomerId = customerId || env.GOOGLE_ADS_CUSTOMER_ID || '';
+  const apiUploadConfigured = Boolean(
+    isConfiguredSecret(env.GOOGLE_ADS_DEVELOPER_TOKEN) &&
+    isConfiguredSecret(env.GOOGLE_ADS_CLIENT_ID) &&
+    isConfiguredSecret(env.GOOGLE_ADS_CLIENT_SECRET) &&
+    isConfiguredSecret(env.GOOGLE_ADS_REFRESH_TOKEN) &&
+    String(resolvedCustomerId).replace(/\D/g, '')
+  );
+
+  if (upload) {
+    try {
+      const uploadRes = await uploadGoogleAdsConversions({
+        handoffs: rows,
+        customerId: resolvedCustomerId,
+        loginCustomerId: env.GOOGLE_ADS_LOGIN_CUSTOMER_ID || '',
+        developerToken: env.GOOGLE_ADS_DEVELOPER_TOKEN || '',
+        clientId: env.GOOGLE_ADS_CLIENT_ID || '',
+        clientSecret: env.GOOGLE_ADS_CLIENT_SECRET || '',
+        refreshToken: env.GOOGLE_ADS_REFRESH_TOKEN || '',
+        conversionActionMap: mergedActionMap,
+        validateOnly: Boolean(validateOnly),
+      });
+      if (uploadRes.uploaded) {
+        await repo.logAudit('google_ads_conversions_uploaded', {
+          ownerUid: caller.uid,
+          uploadedCount: uploadRes.uploadedCount || 0,
+          validateOnly: Boolean(validateOnly),
+          agentId: 'exportAdsConversions_v2',
+          detail: `Uploaded ${uploadRes.uploadedCount || 0} conversion(s) to Google Ads Data Manager API`,
+        });
+      }
+      return {
+        ...uploadRes,
+        apiUploadConfigured: Boolean(uploadRes.configured),
+      };
+    } catch (err) {
+      throw _serviceError('failed-precondition', err.message || 'Google Ads API conversion upload failed.');
+    }
+  }
+
   const formatted = formatGoogleAdsDataManagerPayload({
     handoffs: rows,
-    customerId: customerId || env.GOOGLE_ADS_CUSTOMER_ID || '',
-    conversionActionMap: conversionActionMap || {},
+    customerId: resolvedCustomerId,
+    conversionActionMap: mergedActionMap,
   });
   return {
     ok: true,
-    apiUploadConfigured: Boolean(env.GOOGLE_ADS_DEVELOPER_TOKEN && env.GOOGLE_ADS_REFRESH_TOKEN),
+    apiUploadConfigured,
     ...formatted,
+  };
+}
+
+async function pushClickContractsHandoff({ repo, env, caller, data }) {
+  const { handoff } = data || {};
+  if (!handoff || typeof handoff !== 'object') {
+    throw _serviceError('invalid-argument', 'handoff payload is required.');
+  }
+  if (handoff.masterLeadId && typeof handoff.masterLeadId === 'string') {
+    await repo.verifyCallerLeadAccess(caller.uid, caller.email, handoff.masterLeadId);
+  }
+  const secret = isConfiguredSecret(env.CLICK_CONTRACTS_OUTBOUND_SECRET)
+    ? env.CLICK_CONTRACTS_OUTBOUND_SECRET
+    : (env.CLICK_CONTRACTS_WEBHOOK_SECRET || '');
+  try {
+    const res = await sendClickContractsOutboundHandoff({
+      handoff,
+      ownerUid: caller.uid,
+      ownerEmail: caller.email,
+      webhookUrl: env.CLICK_CONTRACTS_OUTBOUND_WEBHOOK_URL || '',
+      secret,
+    });
+    if (res.delivered) {
+      await repo.logAudit('click_contracts_outbound_push', {
+        ownerUid: caller.uid,
+        handoffId: handoff.id || null,
+        prospectId: handoff.prospectId || null,
+        externalDealId: res.externalDealId || null,
+        agentId: 'pushClickContractsHandoff_v1',
+        detail: `Pushed signed handoff ${handoff.id || handoff.prospectId || ''} to Click Contracts`,
+      });
+    }
+    return res;
+  } catch (err) {
+    throw _serviceError('failed-precondition', err.message || 'Click Contracts outbound push failed.');
+  }
+}
+
+async function getIntegrationReadiness({ repo, env, caller }) {
+  if (!repo.isOperatorEmail(caller.email)) {
+    throw _serviceError('permission-denied', 'Operator access required.');
+  }
+  return {
+    ok: true,
+    ...getIntegrationReadinessReport(env),
   };
 }
 
@@ -278,7 +375,7 @@ async function searchLeads({ repo, caller, data }) {
 
 async function handleClickContractsWebhook({ repo, env, rawBody, signatureHeader, body }) {
   const webhookSecret = env.CLICK_CONTRACTS_WEBHOOK_SECRET;
-  if (!webhookSecret || !String(webhookSecret).trim()) {
+  if (!isConfiguredSecret(webhookSecret)) {
     return { status: 503, body: { error: 'CLICK_CONTRACTS_WEBHOOK_SECRET not configured yet in functions/.env' } };
   }
   if (!verifyClickContractsSignature(rawBody || JSON.stringify(body || {}), signatureHeader, webhookSecret)) {
@@ -329,5 +426,7 @@ module.exports = {
   getStreetView,
   exportAds,
   searchLeads,
+  pushClickContractsHandoff,
+  getIntegrationReadiness,
   handleClickContractsWebhook,
 };

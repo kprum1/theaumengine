@@ -1,17 +1,24 @@
 'use strict';
 
 const crypto = require('crypto');
+const { assertSafeHttpsUrl } = require('./crm');
+const { isConfiguredSecret, isConfiguredUrl } = require('./lib/env_config');
 
 const ALLOWED_STAGES = new Set(['Sent to Click Contracts', 'Under Contract', 'Closed']);
 
-function verifyClickContractsSignature(rawBody, signatureHeader, secret) {
-  if (!secret || !String(secret).trim()) return false;
-  if (!signatureHeader || typeof signatureHeader !== 'string') return false;
+function computeClickContractsSignature(rawBody, secret) {
   const raw = Buffer.isBuffer(rawBody) ? rawBody : Buffer.from(String(rawBody || ''), 'utf8');
-  const expectedHex = crypto
+  const hex = crypto
     .createHmac('sha256', String(secret).trim())
     .update(raw)
     .digest('hex');
+  return `sha256=${hex}`;
+}
+
+function verifyClickContractsSignature(rawBody, signatureHeader, secret) {
+  if (!isConfiguredSecret(secret)) return false;
+  if (!signatureHeader || typeof signatureHeader !== 'string') return false;
+  const expectedHex = computeClickContractsSignature(rawBody, secret).replace(/^sha256=/i, '');
 
   const cleaned = signatureHeader.trim().replace(/^sha256=/i, '').toLowerCase();
   if (!/^[0-9a-f]{64}$/.test(cleaned)) return false;
@@ -102,9 +109,92 @@ function applyClickContractsStageUpdate(existingHandoffs = [], update) {
   return { matched: true, handoffs: list, updatedRecord };
 }
 
+async function sendClickContractsOutboundHandoff({
+  handoff = {},
+  ownerUid = '',
+  ownerEmail = '',
+  webhookUrl = '',
+  secret = '',
+  fetchImpl = fetch,
+}) {
+  if (!isConfiguredUrl(webhookUrl) || !isConfiguredSecret(secret)) {
+    return {
+      ok: true,
+      configured: false,
+      delivered: false,
+      reason: !isConfiguredUrl(webhookUrl)
+        ? 'CLICK_CONTRACTS_OUTBOUND_WEBHOOK_URL not configured'
+        : 'CLICK_CONTRACTS_WEBHOOK_SECRET not configured',
+    };
+  }
+
+  const safeUrl = assertSafeHttpsUrl(webhookUrl, 'Click Contracts Outbound Webhook URL');
+  const payload = {
+    schemaVersion: 'clickcontacts.handoff.v1',
+    event: 'deal.handoff.created',
+    sentAt: new Date().toISOString(),
+    ownerUid: String(ownerUid || '').trim(),
+    ownerEmail: String(ownerEmail || '').trim().toLowerCase(),
+    handoff: {
+      id: String(handoff.id || '').trim(),
+      prospectId: String(handoff.prospectId || '').trim(),
+      masterLeadId: String(handoff.masterLeadId || '').trim() || null,
+      name: String(handoff.name || '').trim().slice(0, 160),
+      coOwner: String(handoff.coOwner || '').trim().slice(0, 160) || null,
+      email: String(handoff.email || '').trim().slice(0, 160) || null,
+      phone: String(handoff.phone || '').trim().slice(0, 40) || null,
+      propertyAddress: String(handoff.propertyAddress || '').trim().slice(0, 260) || null,
+      parcelId: String(handoff.parcelId || '').trim().slice(0, 80) || null,
+      dealSide: String(handoff.dealSide || 'Listing').trim().slice(0, 40),
+      vertical: String(handoff.vertical || 'real_estate').trim().slice(0, 40),
+      niche: String(handoff.niche || '').trim().slice(0, 100) || null,
+      numericValue: Number(handoff.numericValue) > 0 ? Math.round(Number(handoff.numericValue)) : 0,
+      commissionPct: Number(handoff.commissionPct) > 0 ? Number(handoff.commissionPct) : 3.0,
+      estCommission: Number(handoff.estCommission) >= 0 ? Math.round(Number(handoff.estCommission)) : 0,
+      stage: ALLOWED_STAGES.has(handoff.stage) ? handoff.stage : 'Sent to Click Contracts',
+      summary: String(handoff.summary || handoff.clickContractsSummary || '').trim().slice(0, 1000) || null,
+      attribution: handoff.attribution && typeof handoff.attribution === 'object' ? handoff.attribution : null,
+    },
+  };
+
+  const bodyStr = JSON.stringify(payload);
+  const signature = computeClickContractsSignature(bodyStr, secret);
+
+  const resp = await fetchImpl(safeUrl, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-ClickContracts-Signature': signature,
+      'X-ClickContacts-Event': payload.event,
+    },
+    body: bodyStr,
+    signal: AbortSignal.timeout(12000),
+  });
+
+  const respJson = await resp.json().catch(() => null);
+  if (!resp.ok) {
+    throw new Error(`Click Contracts partner webhook HTTP ${resp.status}: ${respJson?.error || resp.statusText || 'failed'}`);
+  }
+
+  const remoteUrl = typeof respJson?.clickContractsUrl === 'string' && /^https:\/\//i.test(respJson.clickContractsUrl)
+    ? respJson.clickContractsUrl
+    : null;
+
+  return {
+    ok: true,
+    configured: true,
+    delivered: true,
+    status: resp.status,
+    externalDealId: respJson?.externalDealId || respJson?.contractId || respJson?.id || null,
+    clickContractsUrl: remoteUrl,
+  };
+}
+
 module.exports = {
   ALLOWED_STAGES,
+  computeClickContractsSignature,
   verifyClickContractsSignature,
   normalizeClickContractsWebhookPayload,
   applyClickContractsStageUpdate,
+  sendClickContractsOutboundHandoff,
 };

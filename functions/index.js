@@ -33,8 +33,16 @@ const {
   getStreetView,
   exportAds,
   searchLeads,
+  pushClickContractsHandoff,
+  getIntegrationReadiness,
   handleClickContractsWebhook,
 } = require('./lib/service_handlers');
+const { isConfiguredSecret } = require('./lib/env_config');
+const {
+  buildCheckoutSessionParams,
+  handleStripeWebhookEvent,
+  createCustomerPortalSession,
+} = require('./lib/billing');
 const {
   computeServiceStates,
   extractQueueLeadStates,
@@ -943,7 +951,7 @@ exports.processDailyDigestBatch = onRequest({ cors: false, rawBody: true }, asyn
     return res.status(405).json({ error: 'Method not allowed — use POST' });
   }
   const workerSecret = process.env.DIGEST_WORKER_SECRET;
-  if (!workerSecret || !String(workerSecret).trim()) {
+  if (!isConfiguredSecret(workerSecret)) {
     return res.status(503).json({ error: 'DIGEST_WORKER_SECRET not configured yet in functions/.env' });
   }
   const sigHeader = req.get('x-digest-worker-signature') || '';
@@ -1024,67 +1032,51 @@ exports.createCheckoutSession = onRequest({ cors: true }, async (req, res) => {
   if (req.method !== 'POST') return res.status(405).json({ error: 'POST only' });
 
   const stripeKey = process.env.STRIPE_SECRET_KEY;
-  if (!stripeKey || stripeKey === 'sk_test_REPLACE_ME') {
-    return res.status(500).json({ error: 'Stripe not configured — set STRIPE_SECRET_KEY in functions/.env' });
+  if (!isConfiguredSecret(stripeKey)) {
+    return res.status(503).json({ error: 'Stripe not configured — set STRIPE_SECRET_KEY in functions/.env' });
   }
 
-  const stripeClient = stripe(stripeKey);
-  const { email, app, vertical, firmName, geography, nicheIds, plan } = req.body || {};
-  const isClickContacts = app === 'click_contacts' || vertical === 'real_estate';
-  const baseUrl         = isClickContacts ? 'https://click-contacts.web.app' : 'https://theaumengine.web.app';
-  const resolvedVert    = vertical || (isClickContacts ? 'real_estate' : 'financial_advisor');
-  const resolvedPlan    = String(plan || '').trim().toLowerCase() === 'team' ? 'team' : 'solo';
-
-  const configuredPriceId = isClickContacts
-    ? (resolvedPlan === 'team' ? process.env.STRIPE_PRICE_ID_CC_TEAM : process.env.STRIPE_PRICE_ID_CC_SOLO)
-    : null;
-  const unitAmountCents = (isClickContacts && resolvedPlan === 'team') ? 125000 : 50000;
-
-  const lineItem = configuredPriceId
-    ? { price: configuredPriceId.trim(), quantity: 1 }
-    : {
-        price_data: {
-          currency: 'usd',
-          unit_amount: unitAmountCents,
-          product_data: {
-            name: isClickContacts
-              ? (resolvedPlan === 'team' ? 'Click Contacts — Team Seat' : 'Click Contacts — Solo Seat')
-              : 'The AUM Engine — Founding Cohort Access',
-            description: isClickContacts
-              ? 'Territory provisioning, Real Estate & Advisor niche targeting, outreach studio, and Click Contracts handoff.'
-              : 'One-time setup fee. Includes onboarding, niche configuration, and your first batch of exclusive niche-qualified prospects.',
-            ...(!isClickContacts ? { images: ['https://theaumengine.web.app/assets/og-image.png'] } : {}),
-          },
-        },
-        quantity: 1,
-      };
+  const stripeClient = stripe(stripeKey.trim());
+  const originHeader = req.get('origin') || '';
 
   try {
-    const session = await stripeClient.checkout.sessions.create({
-      payment_method_types: ['card'],
-      mode: 'payment',
-      customer_email: email || undefined,
-      line_items: [lineItem],
-      success_url: `${baseUrl}/?payment=success&session_id={CHECKOUT_SESSION_ID}`,
-      cancel_url:  `${baseUrl}/?payment=cancelled`,
-      metadata: {
-        source:          isClickContacts ? 'click_contacts_checkout' : 'founding_cohort',
-        app:             isClickContacts ? 'click_contacts' : 'aum_engine',
-        vertical:        resolvedVert,
-        plan:            isClickContacts ? resolvedPlan : 'founding_cohort',
-        requested_email: email || '',
-        firmName:        String(firmName || '').slice(0, 120),
-        geography:       String(geography || '').slice(0, 120),
-        nicheIds:        Array.isArray(nicheIds) ? nicheIds.join(',').slice(0, 200) : '',
-      },
+    const sessionParams = await buildCheckoutSessionParams({
+      stripeClient,
+      body: req.body || {},
+      originHeader,
+      env: process.env,
     });
+    const session = await stripeClient.checkout.sessions.create(sessionParams);
 
-    console.info('[Stripe] Checkout session created:', session.id, 'for', email || 'unknown');
-    return res.status(200).json({ url: session.url, sessionId: session.id });
+    console.info('[Stripe] Checkout session created:', session.id, 'mode:', sessionParams.mode, 'for', req.body?.email || 'unknown');
+    return res.status(200).json({ url: session.url, sessionId: session.id, mode: sessionParams.mode });
 
   } catch (e) {
     console.error('[Stripe] createCheckoutSession error:', e.message);
     return res.status(500).json({ error: e.message });
+  }
+});
+
+exports.createBillingPortalSession = onCall({ enforceAppCheck: false }, async (req) => {
+  if (!req.auth) {
+    throw new functions.https.HttpsError('unauthenticated', 'Authentication required.');
+  }
+  const stripeKey = process.env.STRIPE_SECRET_KEY;
+  if (!isConfiguredSecret(stripeKey)) {
+    throw new functions.https.HttpsError('failed-precondition', 'Stripe billing portal is not active yet.');
+  }
+  const stripeClient = stripe(stripeKey.trim());
+  try {
+    return await createCustomerPortalSession({
+      stripeClient,
+      db,
+      caller: { uid: req.auth.uid, email: (req.auth.token.email || '').toLowerCase() },
+      data: req.data || {},
+      env: process.env,
+    });
+  } catch (err) {
+    const code = err?.code === 'failed-precondition' ? 'failed-precondition' : 'internal';
+    throw new functions.https.HttpsError(code, err?.message || 'Unable to open Stripe Billing Portal.');
   }
 });
 
@@ -1113,102 +1105,31 @@ exports.stripeWebhook = onRequest({ cors: false, rawBody: true }, async (req, re
   const stripeKey     = process.env.STRIPE_SECRET_KEY;
   const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
 
-  if (!stripeKey || stripeKey === 'sk_test_REPLACE_ME') {
-    return res.status(500).send('Stripe not configured');
+  if (!isConfiguredSecret(stripeKey) || !isConfiguredSecret(webhookSecret)) {
+    return res.status(503).send('Stripe webhook not configured yet');
   }
 
-  const stripeClient = stripe(stripeKey);
+  const stripeClient = stripe(stripeKey.trim());
   const sig = req.headers['stripe-signature'];
 
   let event;
   try {
-    // Verify the webhook signature — rejects spoofed requests
     event = stripeClient.webhooks.constructEvent(
-      req.rawBody,   // raw Buffer — must NOT be parsed by body-parser
+      req.rawBody,
       sig,
-      webhookSecret || ''
+      webhookSecret.trim()
     );
   } catch (err) {
     console.error('[StripeWebhook] Signature verification failed:', err.message);
     return res.status(400).send(`Webhook Error: ${err.message}`);
   }
 
-  // ── Handle checkout.session.completed ────────────────────
-  if (event.type === 'checkout.session.completed') {
-    const session = event.data.object;
-
-    // Extract customer email (from session or metadata)
-    const customerEmail = (session.customer_email || session.metadata?.requested_email || '').toLowerCase().trim();
-    const sessionId     = session.id;
-    const amountPaid    = session.amount_total;  // in cents
-
-    console.info(`[StripeWebhook] Payment confirmed — ${customerEmail} — $${(amountPaid/100).toFixed(2)} — session:${sessionId}`);
-
-    if (!customerEmail) {
-      console.warn('[StripeWebhook] No customer email on session — provisioning skipped');
-      return res.status(200).send('OK (no email)');
-    }
-
-    try {
-      // Check if already provisioned by email (idempotent)
-      const existing = await db.collection('advisor_pool_pending')
-        .where('email', '==', customerEmail)
-        .limit(1).get();
-
-      if (!existing.empty) {
-        console.info('[StripeWebhook] Already in advisor_pool_pending:', customerEmail);
-        return res.status(200).send('OK (already exists)');
-      }
-
-      const now      = new Date().toISOString();
-      const meta     = session.metadata || {};
-      const metaNicheIds = meta.nicheIds ? String(meta.nicheIds).split(',').map(s => s.trim()).filter(Boolean) : [];
-
-      // Write provisional record to advisor_pool_pending
-      // This is keyed by email (not UID) — auth.js matches on first login
-      // and promotes to advisor_pool with real UID as the doc ID
-      const metaState = meta.geography ? String(meta.geography).trim().toUpperCase().slice(0, 2) : '';
-      const provisionalStates = /^[A-Z]{2}$/.test(metaState) ? [metaState] : [];
-      await db.collection('advisor_pool_pending').doc(customerEmail.replace('@', '_at_')).set({
-        email:              customerEmail,
-        status:             'pending_gmail',
-        stripeSessionId:    sessionId,
-        amountPaidCents:    amountPaid,
-        source:             meta.source || 'stripe_checkout',
-        app:                meta.app || 'aum_engine',
-        vertical:           meta.vertical || 'financial_advisor',
-        cohort:             'Cohort-2-2026',
-        nicheIds:           metaNicheIds,
-        licensedStates:     provisionalStates,
-        serviceStates:      computeServiceStates(provisionalStates),
-        activeLeadCap:      25,
-        calendarCapacity:   8,
-        eligibleForRouting: false,
-        routingTier:        'standard',
-        firmName:           meta.firmName || '',
-        geography:          meta.geography || '',
-        createdAt:          now,
-        updatedAt:          now,
-      });
-
-      // Audit log
-      await db.collection('routing_logs').add({
-        event:       'stripe_payment_received',
-        agentId:     'stripeWebhook_v1',
-        email:       customerEmail,
-        sessionId,
-        amountPaid,
-        timestamp:   now,
-        detail:      `Founding cohort payment received — provisional access created`,
-      });
-
-      console.info('[StripeWebhook] ✅ Provisional access created for:', customerEmail);
-
-    } catch (err) {
-      console.error('[StripeWebhook] Firestore write error:', err.message);
-      // Return 200 so Stripe doesn't retry — we'll re-check logs
-      return res.status(200).send('OK (write error logged)');
-    }
+  try {
+    await handleStripeWebhookEvent({ event, db, logger: console });
+  } catch (err) {
+    console.error('[StripeWebhook] Event processing error:', err.message);
+    // Return 200 so Stripe does not infinitely retry on transient Firestore writes; logged for inspection
+    return res.status(200).send('OK (error logged)');
   }
 
   return res.status(200).send('OK');
@@ -1428,6 +1349,10 @@ exports.generateLocalAdCopy = onCall({ enforceAppCheck: false }, (req) => _runCa
 exports.getPropertyStreetView = onCall({ enforceAppCheck: false }, (req) => _runCallableService(req, getStreetView));
 
 exports.exportAdsConversions = onCall({ enforceAppCheck: false }, (req) => _runCallableService(req, exportAds));
+
+exports.pushClickContractsHandoff = onCall({ enforceAppCheck: false }, (req) => _runCallableService(req, pushClickContractsHandoff));
+
+exports.getIntegrationReadiness = onCall({ enforceAppCheck: false }, (req) => _runCallableService(req, getIntegrationReadiness));
 
 // ═══════════════════════════════════════════════════════════════════════════
 // AGENT 15: clickContractsWebhook — Inbound Deal Stage Sync (HMAC-SHA256)

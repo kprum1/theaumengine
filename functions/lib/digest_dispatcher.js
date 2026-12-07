@@ -199,7 +199,7 @@ async function processDigestBatch({
       const digest = buildDigestContent(name, dateStr, events, poolData);
 
       await resendClient.emails.send({
-        from: `${digest.brand.fromName} <hello@theaumengine.com>`,
+        from: `${digest.brand.fromName} <${digest.brand.fromEmail || 'hello@theaumengine.com'}>`,
         to: email,
         subject: digest.subject,
         text: digest.text,

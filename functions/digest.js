@@ -1,6 +1,11 @@
 'use strict';
 
-function resolveDigestBrand(events = [], poolData = {}) {
+const {
+  resolveClickContactsAppUrl,
+  resolveClickContactsFromEmail,
+} = require('./lib/env_config');
+
+function resolveDigestBrand(events = [], poolData = {}, env = process.env) {
   const isClickContacts =
     poolData?.app === 'click_contacts' ||
     String(poolData?.vertical || '').toLowerCase() === 'real_estate' ||
@@ -11,8 +16,9 @@ function resolveDigestBrand(events = [], poolData = {}) {
       isClickContacts: true,
       brandName: 'Click Contacts',
       badgeText: 'CLICK CONTACTS · CLICK SUITE',
-      appUrl: 'https://click-contacts.web.app',
-      fromName: process.env.CLICK_CONTACTS_FROM_NAME || 'Click Contacts',
+      appUrl: resolveClickContactsAppUrl(env),
+      fromName: env.CLICK_CONTACTS_FROM_NAME || 'Click Contacts',
+      fromEmail: resolveClickContactsFromEmail(env),
       audienceNote: "You're receiving this because you're an active Click Contacts workspace member.",
       pageBg: '#F1F2F2',
       cardBg: '#FFFFFF',
@@ -30,7 +36,8 @@ function resolveDigestBrand(events = [], poolData = {}) {
     brandName: 'The AUM Engine',
     badgeText: 'THE AUM ENGINE',
     appUrl: 'https://theaumengine.web.app',
-    fromName: process.env.DIGEST_FROM_NAME || 'The AUM Engine',
+    fromName: env.DIGEST_FROM_NAME || 'The AUM Engine',
+    fromEmail: 'hello@theaumengine.com',
     audienceNote: "You're receiving this because you're an active AUM Engine pilot advisor.",
     pageBg: '#0f172a',
     cardBg: '#1e293b',

@@ -1,9 +1,12 @@
 'use strict';
 
 const crypto = require('crypto');
+const { isConfiguredSecret } = require('./lib/env_config');
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
 const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+const GOOGLE_OAUTH_TOKEN_URL = 'https://oauth2.googleapis.com/token';
+const GOOGLE_ADS_DATA_MANAGER_INGEST_URL = 'https://datamanager.googleapis.com/v1/events:ingest';
 
 function _sha256Normalized(value) {
   const clean = String(value || '').trim().toLowerCase();
@@ -355,12 +358,161 @@ function formatGoogleAdsDataManagerPayload({ handoffs = [], customerId = '', con
   };
 }
 
+async function exchangeGoogleAdsAccessToken({ clientId, clientSecret, refreshToken, fetchImpl = fetch }) {
+  const params = new URLSearchParams({
+    client_id: String(clientId).trim(),
+    client_secret: String(clientSecret).trim(),
+    refresh_token: String(refreshToken).trim(),
+    grant_type: 'refresh_token',
+  });
+  const resp = await fetchImpl(GOOGLE_OAUTH_TOKEN_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: params.toString(),
+    signal: AbortSignal.timeout(12000),
+  });
+  const payload = await resp.json().catch(() => ({}));
+  if (!resp.ok || !payload.access_token) {
+    throw new Error(payload.error_description || payload.error || `Google OAuth token exchange HTTP ${resp.status}`);
+  }
+  return payload.access_token;
+}
+
+async function uploadGoogleAdsConversions({
+  handoffs = [],
+  customerId = '',
+  loginCustomerId = '',
+  developerToken = '',
+  clientId = '',
+  clientSecret = '',
+  refreshToken = '',
+  conversionActionMap = {},
+  validateOnly = false,
+  fetchImpl = fetch,
+}) {
+  const cleanCustomerId = String(customerId || '').replace(/\D/g, '');
+  const missingKeys = [];
+  if (!isConfiguredSecret(developerToken)) missingKeys.push('GOOGLE_ADS_DEVELOPER_TOKEN');
+  if (!isConfiguredSecret(clientId)) missingKeys.push('GOOGLE_ADS_CLIENT_ID');
+  if (!isConfiguredSecret(clientSecret)) missingKeys.push('GOOGLE_ADS_CLIENT_SECRET');
+  if (!isConfiguredSecret(refreshToken)) missingKeys.push('GOOGLE_ADS_REFRESH_TOKEN');
+  if (!cleanCustomerId) missingKeys.push('GOOGLE_ADS_CUSTOMER_ID');
+
+  const formatted = formatGoogleAdsDataManagerPayload({
+    handoffs,
+    customerId: cleanCustomerId,
+    conversionActionMap,
+  });
+
+  if (missingKeys.length > 0) {
+    return {
+      ok: true,
+      configured: false,
+      uploaded: false,
+      missingKeys,
+      ...formatted,
+    };
+  }
+
+  if (!formatted.events.length) {
+    return {
+      ok: true,
+      configured: true,
+      uploaded: false,
+      uploadedCount: 0,
+      reason: 'no_attributable_events',
+      ...formatted,
+    };
+  }
+
+  const accessToken = await exchangeGoogleAdsAccessToken({
+    clientId,
+    clientSecret,
+    refreshToken,
+    fetchImpl,
+  });
+
+  const cleanLoginId = String(loginCustomerId || '').replace(/\D/g, '');
+  const BATCH_LIMIT = 2000;
+  let uploadedCount = 0;
+  const batchResponses = [];
+
+  for (let i = 0; i < formatted.events.length; i += BATCH_LIMIT) {
+    const chunk = formatted.events.slice(i, i + BATCH_LIMIT);
+    const destMap = new Map();
+    const apiEvents = [];
+    for (const ev of chunk) {
+      const actionKey = ev.destination?.productDestinationId || ev.destination?.conversionAction || 'Click Contacts Handoff';
+      if (!destMap.has(actionKey)) {
+        destMap.set(actionKey, {
+          reference: `dest_${destMap.size + 1}`,
+          operatingAccount: { accountType: 'GOOGLE_ADS', accountId: cleanCustomerId },
+          ...(cleanLoginId ? { loginAccount: { accountType: 'GOOGLE_ADS', accountId: cleanLoginId } } : {}),
+          productDestinationId: actionKey,
+        });
+      }
+      const destRef = destMap.get(actionKey).reference;
+      apiEvents.push({
+        destinationReferences: [destRef],
+        transactionId: ev.transactionId,
+        eventTimestamp: ev.eventTimestamp,
+        conversionValue: ev.conversionValue,
+        currency: ev.currency,
+        ...(ev.adIdentifiers ? { adIdentifiers: ev.adIdentifiers } : {}),
+        ...(ev.userData ? { userData: ev.userData } : {}),
+      });
+    }
+
+    const headers = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${accessToken}`,
+      'developer-token': String(developerToken).trim(),
+    };
+    if (cleanLoginId) headers['login-customer-id'] = cleanLoginId;
+
+    const resp = await fetchImpl(GOOGLE_ADS_DATA_MANAGER_INGEST_URL, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        destinations: [...destMap.values()],
+        events: apiEvents,
+        encoding: 'HEX',
+        validateOnly: Boolean(validateOnly),
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+
+    const respJson = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      const msg = respJson?.error?.message || `Google Ads Data Manager API HTTP ${resp.status}`;
+      throw new Error(msg);
+    }
+    uploadedCount += apiEvents.length;
+    batchResponses.push({
+      requestId: respJson.requestId || null,
+      count: apiEvents.length,
+    });
+  }
+
+  return {
+    ok: true,
+    configured: true,
+    uploaded: true,
+    validateOnly: Boolean(validateOnly),
+    uploadedCount,
+    batches: batchResponses,
+    ...formatted,
+  };
+}
+
 module.exports = {
   extractDealFromNotesWithGemini,
   generateLocalAdCopyWithGemini,
   buildStreetViewParams,
   fetchStreetViewPreview,
   formatGoogleAdsDataManagerPayload,
+  exchangeGoogleAdsAccessToken,
+  uploadGoogleAdsConversions,
   _sha256Normalized,
   _normalizePhoneE164,
 };
