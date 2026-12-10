@@ -492,13 +492,11 @@ async function testClickContactsVm() {
   assert.ok(!analyticsHtml.includes('Estimated Est.'), 'Analytics must not repeat Estimated Est.');
   assert.ok(analyticsHtml.includes('Estimated GCI (By Deal %)'), 'Analytics RE card shows dynamic deal % label');
 
-  // Test vertical switch updates messagingAngle & FA disclosure CTA reads 10-Question
+  // Phase 1 FINRA OBA Lock: ClickContacts keeps vertical strictly on real_estate when ENABLE_WEALTH_ADVISOR_VERTICAL=false
+  assert.strictEqual(vm.runInContext('ENABLE_WEALTH_ADVISOR_VERTICAL', ctx), false, 'Phase 1 must enforce ENABLE_WEALTH_ADVISOR_VERTICAL=false');
   ctx.setVerticalPack('financial_advisor', true);
-  assert.ok(!vm.runInContext('ICP_CONFIG.messagingAngle', ctx).includes('property owners'), 'FA vertical updates default messagingAngle');
-  ctx.navigate('ed-disclosure');
-  assert.ok(elements['main-content'].innerHTML.includes('Start 11-Question Intake'), 'FA disclosure CTA must match ED_QUESTIONS_LITE.length (11)');
-  ctx.setVerticalPack('real_estate', true);
-  assert.ok(vm.runInContext('ICP_CONFIG.messagingAngle', ctx).includes('property owners'), 'Switching back restores RE messagingAngle');
+  assert.strictEqual(ctx.getActiveVerticalId(), 'real_estate', 'Phase 1 lock must keep vertical on real_estate');
+  assert.ok(vm.runInContext('ICP_CONFIG.messagingAngle', ctx).includes('property owners'), 'RE messagingAngle stays active under Phase 1 lock');
 
   // Test real OutreachController (ResearchAgent + StrategyAgent + _generateWithContext) across all CTA keys & email angles
   const pDemo = vm.runInContext('PROSPECTS[0]', ctx);
