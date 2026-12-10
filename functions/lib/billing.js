@@ -123,8 +123,16 @@ async function _updateMatchingBillingDocs(db, { customerId, subscriptionId }, pa
   return updated;
 }
 
-async function handleStripeWebhookEvent({ event, db, logger = console }) {
+async function handleStripeWebhookEvent({ event, db, repo = null, logger = console }) {
   const now = new Date().toISOString();
+  const useRepo = Boolean(repo && typeof repo.upsertAdvisorBilling === 'function' && typeof repo.updateBillingByStripeIds === 'function');
+  const writeAudit = async (eventName, payload) => {
+    if (useRepo && typeof repo.logAudit === 'function') {
+      await repo.logAudit(eventName, payload);
+    } else if (db) {
+      await db.collection('routing_logs').add({ event: eventName, ...payload });
+    }
+  };
 
   if (event.type === 'checkout.session.completed') {
     const session = event.data?.object || {};
@@ -136,76 +144,90 @@ async function handleStripeWebhookEvent({ event, db, logger = console }) {
     const meta = session.metadata || {};
     const plan = String(meta.plan || 'solo').toLowerCase();
     const activeLeadCap = PLAN_LEAD_CAPS[plan] || 25;
+    const subscriptionStatus = subscriptionId ? 'active' : 'paid';
 
     logger.info(`[StripeWebhook] Payment confirmed — ${customerEmail || 'no-email'} — $${(amountPaid / 100).toFixed(2)} — session:${sessionId}`);
     if (!customerEmail) {
       return { handled: true, action: 'skipped_no_email' };
     }
 
-    // If user already exists in active advisor_pool by email, attach Stripe billing metadata directly
-    const activeSnap = await db.collection('advisor_pool').where('email', '==', customerEmail).limit(1).get().catch(() => ({ empty: true, docs: [] }));
-    if (!activeSnap.empty) {
-      await activeSnap.docs[0].ref.update({
+    const metaNicheIds = meta.nicheIds ? String(meta.nicheIds).split(',').map(s => s.trim()).filter(Boolean) : [];
+    const metaState = meta.geography ? String(meta.geography).trim().toUpperCase().slice(0, 2) : '';
+    const provisionalStates = /^[A-Z]{2}$/.test(metaState) ? [metaState] : [];
+    const pendingRecord = {
+      email: customerEmail,
+      status: 'pending_gmail',
+      stripeSessionId: sessionId,
+      stripeCustomerId: customerId,
+      stripeSubscriptionId: subscriptionId,
+      subscriptionStatus,
+      plan,
+      amountPaidCents: amountPaid,
+      source: meta.source || 'stripe_checkout',
+      app: meta.app || 'aum_engine',
+      vertical: meta.vertical || 'financial_advisor',
+      cohort: 'Cohort-2-2026',
+      nicheIds: metaNicheIds,
+      licensedStates: provisionalStates,
+      serviceStates: computeServiceStates(provisionalStates),
+      activeLeadCap,
+      calendarCapacity: plan === 'team' ? 20 : 8,
+      eligibleForRouting: false,
+      routingTier: plan === 'team' ? 'team' : 'standard',
+      firmName: meta.firmName || '',
+      geography: meta.geography || '',
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    if (useRepo) {
+      await repo.upsertAdvisorBilling({
+        email: customerEmail,
         plan,
         activeLeadCap,
-        stripeSessionId: sessionId,
-        ...(customerId ? { stripeCustomerId: customerId } : {}),
-        ...(subscriptionId ? { stripeSubscriptionId: subscriptionId } : {}),
-        subscriptionStatus: subscriptionId ? 'active' : 'paid',
-        billingUpdatedAt: now,
-        updatedAt: now,
-      });
-    }
-
-    // Write provisional advisor_pool_pending if not already created (idempotent)
-    const existing = await db.collection('advisor_pool_pending')
-      .where('email', '==', customerEmail)
-      .limit(1)
-      .get();
-
-    if (existing.empty) {
-      const metaNicheIds = meta.nicheIds ? String(meta.nicheIds).split(',').map(s => s.trim()).filter(Boolean) : [];
-      const metaState = meta.geography ? String(meta.geography).trim().toUpperCase().slice(0, 2) : '';
-      const provisionalStates = /^[A-Z]{2}$/.test(metaState) ? [metaState] : [];
-
-      await db.collection('advisor_pool_pending').doc(customerEmail.replace('@', '_at_')).set({
-        email: customerEmail,
-        status: 'pending_gmail',
         stripeSessionId: sessionId,
         stripeCustomerId: customerId,
         stripeSubscriptionId: subscriptionId,
-        subscriptionStatus: subscriptionId ? 'active' : 'paid',
-        plan,
-        amountPaidCents: amountPaid,
-        source: meta.source || 'stripe_checkout',
-        app: meta.app || 'aum_engine',
-        vertical: meta.vertical || 'financial_advisor',
-        cohort: 'Cohort-2-2026',
-        nicheIds: metaNicheIds,
-        licensedStates: provisionalStates,
-        serviceStates: computeServiceStates(provisionalStates),
-        activeLeadCap,
-        calendarCapacity: plan === 'team' ? 20 : 8,
-        eligibleForRouting: false,
-        routingTier: plan === 'team' ? 'team' : 'standard',
-        firmName: meta.firmName || '',
-        geography: meta.geography || '',
-        createdAt: now,
-        updatedAt: now,
+        subscriptionStatus,
+        pendingRecord,
       });
-    } else if (customerId || subscriptionId) {
-      await existing.docs[0].ref.update({
-        ...(customerId ? { stripeCustomerId: customerId } : {}),
-        ...(subscriptionId ? { stripeSubscriptionId: subscriptionId } : {}),
-        subscriptionStatus: subscriptionId ? 'active' : 'paid',
-        plan,
-        activeLeadCap,
-        updatedAt: now,
-      });
+    } else {
+      // If user already exists in active advisor_pool by email, attach Stripe billing metadata directly
+      const activeSnap = await db.collection('advisor_pool').where('email', '==', customerEmail).limit(1).get().catch(() => ({ empty: true, docs: [] }));
+      if (!activeSnap.empty) {
+        await activeSnap.docs[0].ref.update({
+          plan,
+          activeLeadCap,
+          stripeSessionId: sessionId,
+          ...(customerId ? { stripeCustomerId: customerId } : {}),
+          ...(subscriptionId ? { stripeSubscriptionId: subscriptionId } : {}),
+          subscriptionStatus,
+          billingUpdatedAt: now,
+          updatedAt: now,
+        });
+      }
+
+      // Write provisional advisor_pool_pending if not already created (idempotent)
+      const existing = await db.collection('advisor_pool_pending')
+        .where('email', '==', customerEmail)
+        .limit(1)
+        .get();
+
+      if (existing.empty) {
+        await db.collection('advisor_pool_pending').doc(customerEmail.replace('@', '_at_')).set(pendingRecord);
+      } else if (customerId || subscriptionId) {
+        await existing.docs[0].ref.update({
+          ...(customerId ? { stripeCustomerId: customerId } : {}),
+          ...(subscriptionId ? { stripeSubscriptionId: subscriptionId } : {}),
+          subscriptionStatus,
+          plan,
+          activeLeadCap,
+          updatedAt: now,
+        });
+      }
     }
 
-    await db.collection('routing_logs').add({
-      event: 'stripe_payment_received',
+    await writeAudit('stripe_payment_received', {
       agentId: 'stripeWebhook_v2',
       email: customerEmail,
       plan,
@@ -225,15 +247,17 @@ async function handleStripeWebhookEvent({ event, db, logger = console }) {
     const customerId = typeof sub.customer === 'string' ? sub.customer : (sub.customer?.id || null);
     const subscriptionId = sub.id || null;
     const status = String(sub.status || 'active');
-    const updated = await _updateMatchingBillingDocs(db, { customerId, subscriptionId }, {
+    const patch = {
       subscriptionStatus: status,
       cancelAtPeriodEnd: Boolean(sub.cancel_at_period_end),
       currentPeriodEnd: sub.current_period_end ? new Date(sub.current_period_end * 1000).toISOString() : null,
       billingUpdatedAt: now,
       updatedAt: now,
-    });
-    await db.collection('routing_logs').add({
-      event: 'stripe_subscription_updated',
+    };
+    const updated = useRepo
+      ? await repo.updateBillingByStripeIds({ customerId, subscriptionId }, patch)
+      : await _updateMatchingBillingDocs(db, { customerId, subscriptionId }, patch);
+    await writeAudit('stripe_subscription_updated', {
       agentId: 'stripeWebhook_v2',
       customerId,
       subscriptionId,
@@ -249,14 +273,16 @@ async function handleStripeWebhookEvent({ event, db, logger = console }) {
     const sub = event.data?.object || {};
     const customerId = typeof sub.customer === 'string' ? sub.customer : (sub.customer?.id || null);
     const subscriptionId = sub.id || null;
-    const updated = await _updateMatchingBillingDocs(db, { customerId, subscriptionId }, {
+    const patch = {
       subscriptionStatus: 'canceled',
       eligibleForRouting: false,
       billingUpdatedAt: now,
       updatedAt: now,
-    });
-    await db.collection('routing_logs').add({
-      event: 'stripe_subscription_canceled',
+    };
+    const updated = useRepo
+      ? await repo.updateBillingByStripeIds({ customerId, subscriptionId }, patch)
+      : await _updateMatchingBillingDocs(db, { customerId, subscriptionId }, patch);
+    await writeAudit('stripe_subscription_canceled', {
       agentId: 'stripeWebhook_v2',
       customerId,
       subscriptionId,
@@ -271,13 +297,15 @@ async function handleStripeWebhookEvent({ event, db, logger = console }) {
     const inv = event.data?.object || {};
     const customerId = typeof inv.customer === 'string' ? inv.customer : (inv.customer?.id || null);
     const subscriptionId = typeof inv.subscription === 'string' ? inv.subscription : (inv.subscription?.id || null);
-    const updated = await _updateMatchingBillingDocs(db, { customerId, subscriptionId }, {
+    const patch = {
       subscriptionStatus: 'past_due',
       billingUpdatedAt: now,
       updatedAt: now,
-    });
-    await db.collection('routing_logs').add({
-      event: 'stripe_payment_failed',
+    };
+    const updated = useRepo
+      ? await repo.updateBillingByStripeIds({ customerId, subscriptionId }, patch)
+      : await _updateMatchingBillingDocs(db, { customerId, subscriptionId }, patch);
+    await writeAudit('stripe_payment_failed', {
       agentId: 'stripeWebhook_v2',
       customerId,
       subscriptionId,
@@ -291,11 +319,26 @@ async function handleStripeWebhookEvent({ event, db, logger = console }) {
   return { handled: false, action: 'ignored', type: event.type };
 }
 
-async function createCustomerPortalSession({ stripeClient, db, caller, data = {}, env = process.env }) {
+async function createCustomerPortalSession({ stripeClient, db, repo = null, caller, data = {}, env = process.env }) {
   let customerId = '';
+  const useRepo = Boolean(repo && typeof repo.getAdvisorPoolDoc === 'function');
 
-  const poolSnap = await db.collection('advisor_pool').doc(caller.uid).get().catch(() => null);
-  const poolData = poolSnap?.exists ? (poolSnap.data() || {}) : {};
+  let poolData = {};
+  let poolExists = false;
+  if (useRepo) {
+    const doc = await repo.getAdvisorPoolDoc(caller.uid).catch(() => null);
+    if (doc) {
+      poolData = doc;
+      poolExists = true;
+    }
+  } else if (db) {
+    const poolSnap = await db.collection('advisor_pool').doc(caller.uid).get().catch(() => null);
+    if (poolSnap?.exists) {
+      poolData = poolSnap.data() || {};
+      poolExists = true;
+    }
+  }
+
   if (typeof poolData.stripeCustomerId === 'string' && poolData.stripeCustomerId.trim()) {
     customerId = poolData.stripeCustomerId.trim();
   }
@@ -305,11 +348,15 @@ async function createCustomerPortalSession({ stripeClient, db, caller, data = {}
     const first = found?.data?.[0];
     if (first?.id) {
       customerId = first.id;
-      if (poolSnap?.exists) {
-        await db.collection('advisor_pool').doc(caller.uid).update({
-          stripeCustomerId: customerId,
-          updatedAt: new Date().toISOString(),
-        }).catch(() => {});
+      if (poolExists) {
+        if (useRepo && typeof repo.setAdvisorStripeCustomerId === 'function') {
+          await repo.setAdvisorStripeCustomerId(caller.uid, customerId).catch(() => {});
+        } else if (db) {
+          await db.collection('advisor_pool').doc(caller.uid).update({
+            stripeCustomerId: customerId,
+            updatedAt: new Date().toISOString(),
+          }).catch(() => {});
+        }
       }
     }
   }

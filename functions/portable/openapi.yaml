@@ -1,0 +1,545 @@
+openapi: 3.1.0
+info:
+  title: Click Contacts Portable API
+  version: 2.0.0
+  description: >
+    Cloud-portable REST API for Click Contacts (Click Suite), deployable on AWS
+    (ECS Fargate, App Runner, or Lambda + API Gateway + RDS PostgreSQL + Cognito)
+    or GCP/Firebase with identical service handlers and RBAC semantics.
+servers:
+  - url: http://localhost:8080
+    description: Local Docker Compose (Postgres 16 + API)
+  - url: https://api.clickcontacts.com
+    description: Production Custom Domain (AWS / Portable Runtime)
+tags:
+  - name: System
+  - name: Leads
+  - name: Assignments
+  - name: Workspace
+  - name: Billing
+  - name: CRM
+  - name: GoogleStack
+  - name: Webhooks
+  - name: Admin
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Verified Firebase Auth or AWS Cognito / OIDC RS256/ES256 JWT.
+    StripeSignature:
+      type: apiKey
+      in: header
+      name: Stripe-Signature
+    ClickContractsHmac:
+      type: apiKey
+      in: header
+      name: X-ClickContracts-Signature
+    DigestWorkerHmac:
+      type: apiKey
+      in: header
+      name: X-Digest-Worker-Signature
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+    PropertySpecs:
+      type: object
+      description: Canonical 27 Real Estate Property Spec fields (functions/lib/property_specs.js).
+      properties:
+        sqft: { type: integer, nullable: true }
+        beds: { type: number, nullable: true }
+        baths: { type: number, nullable: true }
+        stories: { type: number, nullable: true }
+        garageSpaces: { type: integer, nullable: true }
+        buildYear: { type: integer, nullable: true }
+        lotSqFt: { type: integer, nullable: true }
+        lotAcres: { type: number, nullable: true }
+        propertyType: { type: string, nullable: true }
+        landValue: { type: integer, nullable: true }
+        buildingValue: { type: integer, nullable: true }
+        annualTax: { type: integer, nullable: true }
+        taxDelinquentYear: { type: string, nullable: true }
+        salePrice: { type: integer, nullable: true }
+        saleDate: { type: string, nullable: true }
+        saleDeedType: { type: string, nullable: true }
+        yearsOwned: { type: integer, nullable: true }
+        homesteadStatus: { type: string, nullable: true }
+        ownerOccupied: { type: boolean, nullable: true }
+        subdivision: { type: string, nullable: true }
+        schoolDistrict: { type: string, nullable: true }
+        estimatedEquity: { type: integer, nullable: true }
+        equityPercent: { type: number, nullable: true }
+        openMortgageBalance: { type: integer, nullable: true }
+        avmValue: { type: integer, nullable: true }
+        propertyDetailsSource: { type: string, nullable: true }
+        propertyDetailsEnrichedAt: { type: string, format: date-time, nullable: true }
+    MasterLead:
+      allOf:
+        - type: object
+          required: [id]
+          properties:
+            id: { type: string }
+            firstName: { type: string }
+            lastName: { type: string }
+            fullName: { type: string }
+            email: { type: string }
+            phone: { type: string }
+            title: { type: string }
+            company: { type: string }
+            city: { type: string }
+            state: { type: string }
+            zip: { type: string }
+            propertyAddress: { type: string }
+            propertyPid: { type: string }
+            coOwner: { type: string }
+            homeValue: { type: integer }
+            estimatedAUM: { type: string }
+            lat: { type: number, nullable: true }
+            lng: { type: number, nullable: true }
+            coordsApproximate: { type: boolean }
+            vertical: { type: string, enum: [real_estate, financial_advisor] }
+            verticals:
+              type: array
+              items: { type: string }
+            nicheId: { type: string }
+            reNicheId: { type: string }
+            dealSide: { type: string }
+            status: { type: string }
+            enrichmentStatus: { type: string }
+            enrichmentSources:
+              type: array
+              items: { type: string }
+            ownershipStatus: { type: string }
+            fitScore: { type: integer, nullable: true }
+            timingScore: { type: integer, nullable: true }
+            priorityScore: { type: integer, nullable: true }
+            signals:
+              type: array
+              items: { type: string }
+            source: { type: string }
+            updatedAt: { type: string, format: date-time, nullable: true }
+        - $ref: '#/components/schemas/PropertySpecs'
+    LeadAssignment:
+      type: object
+      required: [assignmentId, ownerUid, ownershipStatus]
+      properties:
+        assignmentId: { type: string }
+        masterLeadId: { type: string, nullable: true }
+        ownerUid: { type: string }
+        ownershipStatus: { type: string, enum: [active, pending, released, closed] }
+        assignedBy: { type: string }
+        status: { type: string }
+        advisorStatus: { type: string, nullable: true }
+        outcome: { type: string, nullable: true }
+        replyType: { type: string, nullable: true }
+        replyOutcome: { type: string, nullable: true }
+        notes: { type: string, nullable: true }
+        priorityScore: { type: integer, nullable: true }
+        slaDeadline: { type: string, format: date-time, nullable: true }
+        assignedAt: { type: string, format: date-time, nullable: true }
+        updatedAt: { type: string, format: date-time, nullable: true }
+    WorkspaceDocName:
+      type: string
+      enum:
+        - nicheProfile
+        - nicheAnswers
+        - icpConfig
+        - advisorProfile
+        - notes
+        - weeklyCommitments
+        - clickAnalytics
+paths:
+  /health:
+    get:
+      tags: [System]
+      summary: Runtime health check
+      responses:
+        '200':
+          description: Healthy runtime status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  runtime: { type: string }
+                  dbBackend: { type: string, enum: [postgres, firestore] }
+                  authProvider: { type: string }
+                  ts: { type: string, format: date-time }
+  /v1/leads:
+    post:
+      tags: [Leads]
+      summary: Fetch leads for the authenticated caller (advisorMode or explicit IDs)
+      security: [{ BearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                ids:
+                  type: array
+                  maxItems: 200
+                  items: { type: string }
+                advisorMode: { type: boolean }
+                vertical: { type: string }
+      responses:
+        '200':
+          description: Authorized leads and assignments
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  leads:
+                    type: array
+                    items: { $ref: '#/components/schemas/MasterLead' }
+                  assignments:
+                    type: array
+                    items: { $ref: '#/components/schemas/LeadAssignment' }
+                  count: { type: integer }
+                  operatorView: { type: boolean }
+        '401': { description: Unauthorized }
+  /v1/leads/search:
+    post:
+      tags: [Leads]
+      summary: Full-corpus RBAC-scoped lead search
+      security: [{ BearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [query]
+              properties:
+                query: { type: string, minLength: 2, maxLength: 100 }
+                vertical: { type: string }
+                limit: { type: integer, minimum: 1, maximum: 50, default: 50 }
+      responses:
+        '200':
+          description: Matching leads scoped to caller permissions
+        '400': { description: Query too short }
+        '401': { description: Unauthorized }
+  /v1/leads/enrich:
+    post:
+      tags: [Leads]
+      summary: On-demand waterfall enrichment (Apollo -> PDL -> Skip-Trace + Property Specs)
+      security: [{ BearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [masterLeadId]
+              properties:
+                masterLeadId: { type: string }
+                includePropertyDetails: { type: boolean, default: true }
+                force: { type: boolean, default: false }
+      responses:
+        '200': { description: Enrichment result and updated fields }
+        '403': { description: Caller not authorized for lead }
+        '404': { description: Lead not found }
+  /v1/assignments:
+    get:
+      tags: [Assignments]
+      summary: List active/pending assignments owned by caller
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 1000, default: 500 }
+      responses:
+        '200':
+          description: Caller assignments
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  count: { type: integer }
+                  assignments:
+                    type: array
+                    items: { $ref: '#/components/schemas/LeadAssignment' }
+    post:
+      tags: [Assignments]
+      summary: Create a manual self-entered assignment (forbids masterLeadId for non-operators)
+      security: [{ BearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                firstName: { type: string }
+                lastName: { type: string }
+                fullName: { type: string }
+                city: { type: string }
+                state: { type: string }
+                status: { type: string }
+                notes: { type: string }
+      responses:
+        '200': { description: Created assignment }
+        '403': { description: Forbidden masterLeadId injection }
+  /v1/assignments/{assignmentId}:
+    patch:
+      tags: [Assignments]
+      summary: Update status, outcome, or notes on an owned assignment
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - name: assignmentId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                status: { type: string }
+                advisorStatus: { type: string }
+                outcome: { type: string }
+                replyType: { type: string }
+                replyOutcome: { type: string }
+                notes: { type: string }
+      responses:
+        '200': { description: Updated assignment }
+        '403': { description: Not owner }
+        '404': { description: Assignment not found }
+  /v1/workspace:
+    get:
+      tags: [Workspace]
+      summary: Load authenticated user workspace bundle (docs, advisor settings, advisor pool profile)
+      security: [{ BearerAuth: [] }]
+      responses:
+        '200': { description: Workspace payload }
+  /v1/workspace/{docName}:
+    put:
+      tags: [Workspace]
+      summary: Upsert an allowlisted user workspace document
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - name: docName
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/WorkspaceDocName' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200': { description: Saved document confirmation }
+        '400': { description: Unsupported workspace document name }
+  /v1/settings:
+    get:
+      tags: [Workspace]
+      summary: Get advisor settings (booking link, active vertical)
+      security: [{ BearerAuth: [] }]
+      responses:
+        '200': { description: Advisor settings }
+    put:
+      tags: [Workspace]
+      summary: Update advisor settings
+      security: [{ BearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                bookingLink: { type: string }
+                activeVertical: { type: string, enum: [real_estate, financial_advisor] }
+      responses:
+        '200': { description: Updated settings }
+  /v1/outcomes:
+    get:
+      tags: [Workspace]
+      summary: List outreach outcomes logged by the authenticated user
+      security: [{ BearerAuth: [] }]
+      responses:
+        '200': { description: Outreach outcomes list }
+    post:
+      tags: [Workspace]
+      summary: Log a new outreach outcome
+      security: [{ BearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                prospectId: { type: string }
+                nicheId: { type: string }
+                channel: { type: string }
+                stage: { type: string }
+                angle: { type: string }
+                variantChosen: { type: string }
+                editedBeforeSend: { type: boolean }
+                sent: { type: boolean }
+                outcome: { type: string }
+      responses:
+        '200': { description: Logged outreach outcome }
+  /v1/billing/checkout:
+    post:
+      tags: [Billing]
+      summary: Create a public Stripe Checkout session (Solo $500 / Team $1,250, auto recurring vs one-time)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                email: { type: string, format: email }
+                app: { type: string, default: click_contacts }
+                vertical: { type: string, default: real_estate }
+                plan: { type: string, enum: [solo, team], default: solo }
+                firmName: { type: string }
+                geography: { type: string }
+                nicheIds:
+                  type: array
+                  items: { type: string }
+                returnOrigin: { type: string, format: uri }
+      responses:
+        '200':
+          description: Stripe Checkout redirect URL
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  url: { type: string, format: uri }
+                  sessionId: { type: string }
+                  mode: { type: string, enum: [payment, subscription] }
+        '503': { description: Stripe not configured }
+  /v1/billing/portal:
+    post:
+      tags: [Billing]
+      summary: Create an authenticated Stripe Customer Billing Portal session
+      security: [{ BearerAuth: [] }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                app: { type: string, default: click_contacts }
+                returnOrigin: { type: string, format: uri }
+      responses:
+        '200':
+          description: Stripe Billing Portal URL
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  url: { type: string, format: uri }
+        '412': { description: No active Stripe billing profile or Stripe unconfigured }
+  /v1/crm/status:
+    get:
+      tags: [CRM]
+      summary: Masked configuration summary across all 8 supported CRMs
+      security: [{ BearerAuth: [] }]
+      responses:
+        '200': { description: Masked CRM status }
+  /v1/crm/config:
+    post:
+      tags: [CRM]
+      summary: Save or clear encrypted CRM credentials (AES-256-GCM)
+      security: [{ BearerAuth: [] }]
+      responses:
+        '200': { description: Updated masked CRM status }
+  /v1/crm/sync:
+    post:
+      tags: [CRM]
+      summary: Push a normalized clickcontacts.lead.v1 lead (with 27 property specs) to a configured CRM
+      security: [{ BearerAuth: [] }]
+      responses:
+        '200': { description: CRM sync result }
+  /v1/google/extract-deal:
+    post:
+      tags: [GoogleStack]
+      summary: Extract structured Click Contracts deal terms from freeform notes via Gemini
+      security: [{ BearerAuth: [] }]
+      responses:
+        '200': { description: Extracted deal JSON }
+  /v1/google/ad-copy:
+    post:
+      tags: [GoogleStack]
+      summary: Generate hyper-local Google Ads copy for top-converting ZIPs via Gemini
+      security: [{ BearerAuth: [] }]
+      responses:
+        '200': { description: Generated ad copy }
+  /v1/google/street-view:
+    post:
+      tags: [GoogleStack]
+      summary: Signed/proxied Google Street View property preview
+      security: [{ BearerAuth: [] }]
+      responses:
+        '200': { description: Street View preview metadata/data URL }
+  /v1/google/ads-conversions:
+    post:
+      tags: [GoogleStack]
+      summary: Format Google Ads Data Manager CSV or directly upload conversions via OAuth2 API
+      security: [{ BearerAuth: [] }]
+      responses:
+        '200': { description: Exported CSV/JSON or API upload result }
+  /v1/click-contracts/handoff:
+    post:
+      tags: [Webhooks]
+      summary: Fire HMAC-SHA256 signed outbound Click Contracts handoff webhook
+      security: [{ BearerAuth: [] }]
+      responses:
+        '200': { description: Delivery result }
+  /v1/webhooks/stripe:
+    post:
+      tags: [Webhooks]
+      summary: Inbound Stripe webhook (checkout.session.completed, subscription updated/deleted, invoice.payment_failed)
+      security: [{ StripeSignature: [] }]
+      responses:
+        '200': { description: Event processed }
+        '400': { description: Invalid Stripe signature }
+        '503': { description: Stripe webhook not configured }
+  /v1/webhooks/click-contracts:
+    post:
+      tags: [Webhooks]
+      summary: Inbound HMAC-SHA256 signed Click Contracts deal stage webhook
+      security: [{ ClickContractsHmac: [] }]
+      responses:
+        '200': { description: Handoff stage synced }
+        '401': { description: Invalid HMAC signature }
+        '503': { description: CLICK_CONTRACTS_WEBHOOK_SECRET not configured }
+  /v1/internal/digest-batch:
+    post:
+      tags: [Webhooks]
+      summary: Internal HMAC-authenticated daily digest worker batch endpoint (Cloud Tasks / AWS SQS)
+      security: [{ DigestWorkerHmac: [] }]
+      responses:
+        '200': { description: Batch processed }
+        '401': { description: Invalid digest worker signature }
+  /v1/admin/readiness:
+    get:
+      tags: [Admin]
+      summary: Operator-only zero-secret integration readiness diagnostics
+      security: [{ BearerAuth: [] }]
+      responses:
+        '200': { description: Integration readiness matrix }
+        '403': { description: Operator access required }

@@ -8,6 +8,7 @@ const {
   PROPERTY_SPEC_FIELDS,
   normalizePropertySpecs,
   extractHennepinParcelSpecs,
+  extractCarverParcelSpecs,
   formatPropertySpecSignals,
   mergePropertySignals,
   hasCorePropertySpecs,
@@ -86,7 +87,41 @@ async function testPropertySpecsNormalizationAndGis() {
   assert.ok(!merged.includes('🏗️ Built 1990'), 'Stale managed buildYear signal should be replaced');
   assert.ok(merged.includes('🏗️ Built 2004'));
 
-  console.log('PASS: property_specs normalization, Hennepin GIS extractor & signal merging');
+  // Carver County GIS Layer 33 extractor (includes free SQ_FT, BEDROOM, stories, YRBLT, tax, sale)
+  const carverSpecs = extractCarverParcelSpecs({
+    PID: '252990180',
+    SQ_FT: 3207,
+    BEDROOM: 5,
+    YRBLT: 2018,
+    ARCH: '2 Story Frame',
+    ACRES_POLY: 0.35,
+    EMV_LAND: 357500,
+    EMV_BLDG: 1012200,
+    EMV_TOTAL: 1369700,
+    TOTAL_TAX: 16528,
+    SALE_PRICE_ACT: 325000,
+    SaleDate: '12/29/2017',
+    Homestead: 'Y',
+    USE1_DESC: '1A/1B/4BB RESIDENTIAL SINGLE UNIT',
+    PLAT_NAME: 'FOXWOOD',
+    SCHOOL_DST: '0112  ',
+  }, { nowYear: 2026 });
+  assert.strictEqual(carverSpecs.sqft, 3207);
+  assert.strictEqual(carverSpecs.beds, 5);
+  assert.strictEqual(carverSpecs.stories, 2);
+  assert.strictEqual(carverSpecs.buildYear, 2018);
+  assert.strictEqual(carverSpecs.lotAcres, 0.35);
+  assert.strictEqual(carverSpecs.annualTax, 16528);
+  assert.strictEqual(carverSpecs.saleDate, '2017-12-29');
+  assert.strictEqual(carverSpecs.yearsOwned, 9);
+  assert.strictEqual(carverSpecs.propertyType, 'Residential Single Unit');
+  assert.strictEqual(carverSpecs.subdivision, 'Foxwood');
+  assert.strictEqual(carverSpecs.schoolDistrict, '112');
+  assert.strictEqual(carverSpecs.homesteadStatus, 'Homestead');
+  assert.strictEqual(carverSpecs.ownerOccupied, true);
+  assert.strictEqual(carverSpecs.propertyDetailsSource, 'carver_gis');
+
+  console.log('PASS: property_specs normalization, Hennepin & Carver GIS extractors & signal merging');
 }
 
 async function testPropertyDetailsWaterfall() {

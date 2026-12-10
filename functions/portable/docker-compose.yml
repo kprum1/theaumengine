@@ -1,0 +1,90 @@
+# Local & AWS-parity Docker Compose stack for Click Contacts Portable API + PostgreSQL 16
+# Usage:
+#   cd /Users/kosalprum/Documents/AdvDiamondMining/functions/portable
+#   docker compose up --build
+#
+# Optional: pass real integration keys via shell env or a local untracked .env file
+# (never commit real secrets).
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: click-contacts-pg
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-clickcontacts}
+      POSTGRES_USER: ${POSTGRES_USER:-clickcontacts}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-clickcontacts_local_dev}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-clickcontacts} -d ${POSTGRES_DB:-clickcontacts}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: ..
+      dockerfile: portable/Dockerfile
+      args:
+        INSTALL_PG: "true"
+    container_name: click-contacts-api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${PORT:-8080}:8080"
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      PORT: "8080"
+      PORTABLE_DB_BACKEND: postgres
+      DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-clickcontacts}:${POSTGRES_PASSWORD:-clickcontacts_local_dev}@postgres:5432/${POSTGRES_DB:-clickcontacts}}
+      PGSSL: ${PGSSL:-disable}
+      PG_POOL_MAX: ${PG_POOL_MAX:-20}
+      # Auth verification (OIDC / AWS Cognito or Firebase JWT)
+      AUTH_PROVIDER: ${AUTH_PROVIDER:-oidc_jwks}
+      OIDC_JWKS_URL: ${OIDC_JWKS_URL:-}
+      OIDC_ISSUER: ${OIDC_ISSUER:-}
+      OIDC_AUDIENCE: ${OIDC_AUDIENCE:-}
+      CORS_ALLOW_ORIGINS: ${CORS_ALLOW_ORIGINS:-http://localhost:8000,http://127.0.0.1:8000,https://click-contacts.web.app,https://clickcontacts.com}
+      CLICK_CONTACTS_APP_URL: ${CLICK_CONTACTS_APP_URL:-https://clickcontacts.com}
+      # Security: AES-256-GCM CRM envelope encryption (32-byte base64 or 64-char hex)
+      CRM_ENCRYPTION_KEY: ${CRM_ENCRYPTION_KEY:-}
+      CRM_ENCRYPTION_REQUIRED: ${CRM_ENCRYPTION_REQUIRED:-false}
+      # Optional third-party integration credentials (inject via env at runtime)
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+      STRIPE_PRICE_ID_CC_SOLO: ${STRIPE_PRICE_ID_CC_SOLO:-}
+      STRIPE_PRICE_ID_CC_TEAM: ${STRIPE_PRICE_ID_CC_TEAM:-}
+      STRIPE_CHECKOUT_MODE: ${STRIPE_CHECKOUT_MODE:-auto}
+      CLICK_CONTRACTS_WEBHOOK_SECRET: ${CLICK_CONTRACTS_WEBHOOK_SECRET:-}
+      CLICK_CONTRACTS_OUTBOUND_WEBHOOK_URL: ${CLICK_CONTRACTS_OUTBOUND_WEBHOOK_URL:-}
+      CLICK_CONTRACTS_OUTBOUND_SECRET: ${CLICK_CONTRACTS_OUTBOUND_SECRET:-}
+      DIGEST_WORKER_SECRET: ${DIGEST_WORKER_SECRET:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GOOGLE_MAPS_API_KEY: ${GOOGLE_MAPS_API_KEY:-}
+      APOLLO_API_KEY: ${APOLLO_API_KEY:-}
+      PDL_API_KEY: ${PDL_API_KEY:-}
+      BATCHDATA_API_KEY: ${BATCHDATA_API_KEY:-}
+      REALESTATEAPI_KEY: ${REALESTATEAPI_KEY:-}
+      RENTCAST_API_KEY: ${RENTCAST_API_KEY:-}
+      GOOGLE_ADS_DEVELOPER_TOKEN: ${GOOGLE_ADS_DEVELOPER_TOKEN:-}
+      GOOGLE_ADS_CLIENT_ID: ${GOOGLE_ADS_CLIENT_ID:-}
+      GOOGLE_ADS_CLIENT_SECRET: ${GOOGLE_ADS_CLIENT_SECRET:-}
+      GOOGLE_ADS_REFRESH_TOKEN: ${GOOGLE_ADS_REFRESH_TOKEN:-}
+      GOOGLE_ADS_CUSTOMER_ID: ${GOOGLE_ADS_CUSTOMER_ID:-}
+      GOOGLE_ADS_LOGIN_CUSTOMER_ID: ${GOOGLE_ADS_LOGIN_CUSTOMER_ID:-}
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  pg_data:

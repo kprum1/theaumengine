@@ -28,8 +28,8 @@ function _corsHeaders(origin, env = process.env) {
   const allowed = configured.length ? configured : DEFAULT_ALLOW_ORIGINS;
   const headers = {
     ...SECURITY_HEADERS,
-    'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type,Authorization,X-ClickContracts-Signature',
+    'Access-Control-Allow-Methods': 'GET,POST,PUT,PATCH,OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type,Authorization,X-ClickContracts-Signature,Stripe-Signature',
     'Vary': 'Origin',
   };
   if (origin && allowed.includes(origin)) {
@@ -51,10 +51,28 @@ function _mapServiceErrorStatus(err) {
   }
 }
 
-function createPortableApp({ repo, verifyBearerToken, digestBatchHandler = null, env = process.env }) {
+function _parseQueryParams(rawPath) {
+  const qIdx = String(rawPath || '').indexOf('?');
+  if (qIdx < 0) return {};
+  const qs = String(rawPath).slice(qIdx + 1);
+  const params = {};
+  for (const [k, v] of new URLSearchParams(qs).entries()) {
+    params[k] = v;
+  }
+  return params;
+}
+
+function createPortableApp({
+  repo,
+  verifyBearerToken,
+  digestBatchHandler = null,
+  stripeClient = null,
+  env = process.env,
+}) {
   async function handleRequest({ method = 'GET', path = '/', headers = {}, rawBody = '' }) {
     const cleanMethod = String(method).toUpperCase();
     const cleanPath   = String(path).split('?')[0].replace(/\/+$/, '') || '/';
+    const queryParams = _parseQueryParams(path);
     const lowerHeaders = {};
     for (const [k, v] of Object.entries(headers || {})) {
       lowerHeaders[String(k).toLowerCase()] = v;
@@ -71,10 +89,28 @@ function createPortableApp({ repo, verifyBearerToken, digestBatchHandler = null,
         headers: { 'Content-Type': 'application/json', ...cors },
         body: JSON.stringify({
           ok: true,
-          runtime: 'click-contacts-portable-v1',
+          runtime: 'click-contacts-portable-v2',
+          dbBackend: repo?.backend || 'firestore',
           authProvider: env.AUTH_PROVIDER || (env.OIDC_JWKS_URL ? 'oidc_jwks' : 'firebase'),
           ts: new Date().toISOString(),
         }),
+      };
+    }
+
+    // Stripe webhook requires raw unmodified body before JSON parsing
+    if (cleanMethod === 'POST' && cleanPath === '/v1/webhooks/stripe') {
+      const sig = lowerHeaders['stripe-signature'] || '';
+      const res = await handlers.handleStripeWebhook({
+        repo,
+        env,
+        rawBody: typeof rawBody === 'string' ? rawBody : JSON.stringify(rawBody || {}),
+        signatureHeader: sig,
+        stripeClient,
+      });
+      return {
+        status: res.status,
+        headers: { 'Content-Type': 'application/json', ...cors },
+        body: JSON.stringify(res.body),
       };
     }
 
@@ -89,6 +125,21 @@ function createPortableApp({ repo, verifyBearerToken, digestBatchHandler = null,
           body: JSON.stringify({ error: 'Invalid JSON request body' }),
         };
       }
+    }
+
+    // Public Stripe Checkout session endpoint (matches Cloud Function createCheckoutSession)
+    if (cleanMethod === 'POST' && cleanPath === '/v1/billing/checkout') {
+      const res = await handlers.createCheckoutSession({
+        env,
+        body: parsedBody,
+        originHeader: lowerHeaders.origin || '',
+        stripeClient,
+      });
+      return {
+        status: res.status,
+        headers: { 'Content-Type': 'application/json', ...cors },
+        body: JSON.stringify(res.body),
+      };
     }
 
     // Inbound HMAC-authenticated webhook (no Bearer JWT required)
@@ -141,7 +192,7 @@ function createPortableApp({ repo, verifyBearerToken, digestBatchHandler = null,
       };
     }
 
-    // All /v1/* endpoints require verified JWT Bearer token
+    // All remaining /v1/* endpoints require verified JWT Bearer token
     let caller;
     try {
       caller = await verifyBearerToken(lowerHeaders.authorization);
@@ -155,6 +206,9 @@ function createPortableApp({ repo, verifyBearerToken, digestBatchHandler = null,
 
     try {
       let result;
+      const assignmentMatch = cleanPath.match(/^\/v1\/assignments\/([^/]+)$/);
+      const workspaceDocMatch = cleanPath.match(/^\/v1\/workspace\/([^/]+)$/);
+
       if (cleanMethod === 'POST' && cleanPath === '/v1/leads') {
         result = await repo.getLeadsForCaller({
           callerUid: caller.uid,
@@ -166,7 +220,37 @@ function createPortableApp({ repo, verifyBearerToken, digestBatchHandler = null,
       } else if (cleanMethod === 'POST' && cleanPath === '/v1/leads/search') {
         result = await handlers.searchLeads({ repo, caller, data: parsedBody });
       } else if (cleanMethod === 'POST' && cleanPath === '/v1/leads/enrich') {
-        result = await handlers.enrichLead({ repo, caller, data: parsedBody });
+        result = await handlers.enrichLead({ repo, env, caller, data: parsedBody });
+      } else if (cleanMethod === 'GET' && cleanPath === '/v1/assignments') {
+        result = await handlers.listAssignments({ repo, caller, data: queryParams });
+      } else if (cleanMethod === 'POST' && cleanPath === '/v1/assignments') {
+        result = await handlers.createAssignment({ repo, caller, data: parsedBody });
+      } else if ((cleanMethod === 'PATCH' || cleanMethod === 'PUT' || cleanMethod === 'POST') && assignmentMatch) {
+        result = await handlers.updateAssignment({
+          repo,
+          caller,
+          assignmentId: decodeURIComponent(assignmentMatch[1]),
+          data: parsedBody,
+        });
+      } else if (cleanMethod === 'GET' && cleanPath === '/v1/workspace') {
+        result = await handlers.getWorkspace({ repo, caller });
+      } else if ((cleanMethod === 'PUT' || cleanMethod === 'POST') && workspaceDocMatch) {
+        result = await handlers.saveWorkspaceDoc({
+          repo,
+          caller,
+          docName: decodeURIComponent(workspaceDocMatch[1]),
+          data: parsedBody,
+        });
+      } else if (cleanMethod === 'GET' && cleanPath === '/v1/settings') {
+        result = await handlers.getSettings({ repo, caller });
+      } else if ((cleanMethod === 'PUT' || cleanMethod === 'POST' || cleanMethod === 'PATCH') && cleanPath === '/v1/settings') {
+        result = await handlers.saveSettings({ repo, caller, data: parsedBody });
+      } else if (cleanMethod === 'GET' && cleanPath === '/v1/outcomes') {
+        result = await handlers.listOutcomes({ repo, caller, data: queryParams });
+      } else if (cleanMethod === 'POST' && cleanPath === '/v1/outcomes') {
+        result = await handlers.createOutcome({ repo, caller, data: parsedBody });
+      } else if (cleanMethod === 'POST' && cleanPath === '/v1/billing/portal') {
+        result = await handlers.createBillingPortal({ repo, env, caller, data: parsedBody, stripeClient });
       } else if ((cleanMethod === 'GET' || cleanMethod === 'POST') && cleanPath === '/v1/crm/status') {
         result = await handlers.getCrmStatus({ repo, caller });
       } else if (cleanMethod === 'POST' && cleanPath === '/v1/crm/config') {

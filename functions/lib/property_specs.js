@@ -270,6 +270,49 @@ function extractHennepinParcelSpecs(record = {}, options = {}) {
 }
 
 /**
+ * Extract canonical FREE property details from a Carver County GIS
+ * CC_Public_Parcel_App_Test/MapServer/33 parcel record.
+ */
+function extractCarverParcelSpecs(record = {}, options = {}) {
+  const hmstdRaw = _cleanStr(record.Homestead).toUpperCase();
+  const homesteadStatus = hmstdRaw === 'Y' ? 'Homestead'
+    : hmstdRaw === 'N' ? 'Non-Homestead'
+    : (hmstdRaw || '');
+  const ownerOccupied = hmstdRaw === 'Y' ? true : (hmstdRaw === 'N' ? false : undefined);
+
+  // Strip MN tax class prefix e.g. "1A/1B/4BB RESIDENTIAL SINGLE UNIT" -> "Residential Single Unit"
+  const useDescRaw = _cleanStr(record.USE1_DESC).replace(/^[0-9A-Z/]+\s+/, '');
+  const archRaw = _cleanStr(record.ARCH);
+  const storyMatch = archRaw.match(/^(\d+(?:\.\d+)?)\s*story/i);
+  const stories = storyMatch ? Number(storyMatch[1]) : undefined;
+
+  const schoolRaw = _cleanStr(String(record.SCHOOL_DST ?? '')).replace(/^0+/, '');
+  const lotAcres = record.ACRES_POLY ?? record.ACRES_DEED ?? record.Acres_Net;
+  const lotSqFt = record['Shape.STArea()'];
+
+  return normalizePropertySpecs({
+    sqft: record.SQ_FT,
+    beds: record.BEDROOM,
+    ...(stories ? { stories } : {}),
+    buildYear: record.YRBLT,
+    lotAcres,
+    ...(!lotAcres && lotSqFt ? { lotSqFt } : {}),
+    propertyType: _titleCaseWords(useDescRaw || archRaw),
+    landValue: record.EMV_LAND,
+    buildingValue: record.EMV_BLDG,
+    annualTax: record.TOTAL_TAX,
+    salePrice: record.SALE_PRICE_ACT,
+    saleDate: record.SaleDate || record.SARDATE,
+    homesteadStatus,
+    ...(ownerOccupied !== undefined ? { ownerOccupied } : {}),
+    subdivision: _titleCaseWords(record.PLAT_NAME || record.Addition),
+    schoolDistrict: schoolRaw,
+    homeValue: record.EMV_TOTAL,
+    propertyDetailsSource: 'carver_gis',
+  }, options);
+}
+
+/**
  * Build concise, human-readable drawer signals from property specs without
  * duplicating existing signal lines.
  */
@@ -371,6 +414,7 @@ module.exports = {
   PROPERTY_SPEC_FIELDS,
   normalizePropertySpecs,
   extractHennepinParcelSpecs,
+  extractCarverParcelSpecs,
   formatPropertySpecSignals,
   mergePropertySignals,
   hasCorePropertySpecs,

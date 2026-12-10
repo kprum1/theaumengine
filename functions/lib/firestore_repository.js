@@ -1,7 +1,27 @@
 'use strict';
 
 const { applyClickContractsStageUpdate } = require('../click_contracts');
+const { computeServiceStates } = require('./routing_sharding');
 const { createSecretsCipher } = require('./secrets_crypto');
+
+const ALLOWED_WORKSPACE_DOCS = new Set([
+  'nicheProfile',
+  'nicheAnswers',
+  'icpConfig',
+  'advisorProfile',
+  'notes',
+  'weeklyCommitments',
+  'clickAnalytics',
+]);
+
+const ALLOWED_ASSIGNMENT_UPDATE_KEYS = [
+  'status',
+  'advisorStatus',
+  'outcome',
+  'replyType',
+  'replyOutcome',
+  'notes',
+];
 
 const DEFAULT_OPERATOR_ALLOWLIST = [
   'kosal@fin-tegration.com',
@@ -431,6 +451,272 @@ function createFirestoreRepository(db, { operatorAllowlist = DEFAULT_OPERATOR_AL
     });
   }
 
+  // ── Billing & Advisor Pool Parity ──────────────────────────────────────
+  async function getAdvisorPoolDoc(uid) {
+    if (!uid) return null;
+    const snap = await db.collection('advisor_pool').doc(uid).get().catch(() => null);
+    return snap?.exists ? { uid: snap.id, ...(snap.data() || {}) } : null;
+  }
+
+  async function setAdvisorStripeCustomerId(uid, customerId) {
+    if (!uid || !customerId) return;
+    const ref = db.collection('advisor_pool').doc(uid);
+    const snap = await ref.get().catch(() => null);
+    if (snap?.exists) {
+      await ref.update({
+        stripeCustomerId: customerId,
+        updatedAt: new Date().toISOString(),
+      }).catch(() => {});
+    }
+  }
+
+  async function upsertAdvisorBilling({
+    email,
+    plan,
+    activeLeadCap,
+    stripeSessionId,
+    stripeCustomerId,
+    stripeSubscriptionId,
+    subscriptionStatus,
+    pendingRecord,
+  }) {
+    const cleanEmail = String(email || '').toLowerCase().trim();
+    if (!cleanEmail) return { activeUpdated: 0, pendingUpserted: false };
+    const now = new Date().toISOString();
+
+    let activeUpdated = 0;
+    const activeSnap = await db.collection('advisor_pool').where('email', '==', cleanEmail).limit(1).get().catch(() => ({ empty: true, docs: [] }));
+    if (!activeSnap.empty) {
+      await activeSnap.docs[0].ref.update({
+        plan,
+        activeLeadCap,
+        stripeSessionId,
+        ...(stripeCustomerId ? { stripeCustomerId } : {}),
+        ...(stripeSubscriptionId ? { stripeSubscriptionId } : {}),
+        subscriptionStatus,
+        billingUpdatedAt: now,
+        updatedAt: now,
+      });
+      activeUpdated = 1;
+    }
+
+    const existing = await db.collection('advisor_pool_pending')
+      .where('email', '==', cleanEmail)
+      .limit(1)
+      .get();
+
+    if (existing.empty) {
+      await db.collection('advisor_pool_pending').doc(cleanEmail.replace('@', '_at_')).set({
+        ...(pendingRecord || {}),
+        email: cleanEmail,
+        stripeSessionId,
+        stripeCustomerId: stripeCustomerId || null,
+        stripeSubscriptionId: stripeSubscriptionId || null,
+        subscriptionStatus,
+        plan,
+        activeLeadCap,
+        createdAt: now,
+        updatedAt: now,
+      });
+    } else if (stripeCustomerId || stripeSubscriptionId) {
+      await existing.docs[0].ref.update({
+        ...(stripeCustomerId ? { stripeCustomerId } : {}),
+        ...(stripeSubscriptionId ? { stripeSubscriptionId } : {}),
+        subscriptionStatus,
+        plan,
+        activeLeadCap,
+        updatedAt: now,
+      });
+    }
+
+    return { activeUpdated, pendingUpserted: true };
+  }
+
+  async function updateBillingByStripeIds({ customerId, subscriptionId }, patch = {}) {
+    let updated = 0;
+    const targets = ['advisor_pool', 'advisor_pool_pending'];
+    for (const col of targets) {
+      const matchedRefs = new Map();
+      if (customerId) {
+        const snap = await db.collection(col).where('stripeCustomerId', '==', customerId).limit(5).get().catch(() => ({ docs: [] }));
+        for (const d of (snap.docs || [])) matchedRefs.set(d.id, d.ref);
+      }
+      if (subscriptionId) {
+        const snap = await db.collection(col).where('stripeSubscriptionId', '==', subscriptionId).limit(5).get().catch(() => ({ docs: [] }));
+        for (const d of (snap.docs || [])) matchedRefs.set(d.id, d.ref);
+      }
+      for (const ref of matchedRefs.values()) {
+        await ref.update(patch);
+        updated++;
+      }
+    }
+    return updated;
+  }
+
+  // ── Assignments CRUD Parity ────────────────────────────────────────────
+  async function listAssignments({ callerUid, limit = 500 }) {
+    const safeLimit = Math.max(1, Math.min(1000, Number(limit) || 500));
+    const snap = await db.collection('lead_assignments')
+      .where('ownerUid', '==', callerUid)
+      .where('ownershipStatus', 'in', ['active', 'pending'])
+      .limit(safeLimit)
+      .get();
+    return (snap.docs || []).map(d => ({ assignmentId: d.id, ...(d.data() || {}) }));
+  }
+
+  async function createAssignment({ callerUid, callerEmail, data = {} }) {
+    const isOperator = isOperatorEmail(callerEmail);
+    if (!isOperator && data.masterLeadId) {
+      const err = new Error('Direct masterLeadId assignment is forbidden; use routed leads.');
+      err.code = 'permission-denied';
+      throw err;
+    }
+    const now = new Date().toISOString();
+    const record = {
+      ...data,
+      ownerUid: callerUid,
+      ownershipStatus: 'active',
+      assignedBy: 'saveAlAssignment_v2',
+      status: String(data.status || 'new'),
+      assignedAt: now,
+      createdAt: now,
+      updatedAt: now,
+    };
+    if (!isOperator) delete record.masterLeadId;
+    const ref = await db.collection('lead_assignments').add(record);
+    return { assignmentId: ref.id, ...record };
+  }
+
+  async function updateAssignment({ callerUid, callerEmail, assignmentId, patch = {} }) {
+    if (!assignmentId || typeof assignmentId !== 'string') {
+      const err = new Error('assignmentId is required.');
+      err.code = 'invalid-argument';
+      throw err;
+    }
+    const ref = db.collection('lead_assignments').doc(assignmentId);
+    const snap = await ref.get();
+    if (!snap.exists) {
+      const err = new Error('Assignment not found.');
+      err.code = 'not-found';
+      throw err;
+    }
+    const existing = snap.data() || {};
+    if (!isOperatorEmail(callerEmail) && existing.ownerUid !== callerUid) {
+      const err = new Error('Not authorized to modify this assignment.');
+      err.code = 'permission-denied';
+      throw err;
+    }
+    const safePatch = {};
+    for (const key of ALLOWED_ASSIGNMENT_UPDATE_KEYS) {
+      if (patch[key] !== undefined) safePatch[key] = patch[key];
+    }
+    if (Object.keys(safePatch).length === 0) {
+      return { assignmentId: snap.id, ...existing };
+    }
+    safePatch.updatedAt = new Date().toISOString();
+    await ref.update(safePatch);
+    return { assignmentId: snap.id, ...existing, ...safePatch };
+  }
+
+  // ── Workspace, Settings & Outreach Outcomes Parity ─────────────────────
+  async function getAdvisorSettings({ callerUid }) {
+    const snap = await db.collection('advisor_settings').doc(callerUid).get().catch(() => null);
+    if (!snap?.exists) return { bookingLink: null, activeVertical: null };
+    const d = snap.data() || {};
+    return {
+      bookingLink: d.bookingLink || null,
+      activeVertical: d.activeVertical || null,
+      bookingLinkUpdatedAt: d.bookingLinkUpdatedAt || null,
+      verticalUpdatedAt: d.verticalUpdatedAt || null,
+      updatedAt: d.updatedAt || null,
+    };
+  }
+
+  async function saveAdvisorSettings({ callerUid, data = {} }) {
+    const now = new Date().toISOString();
+    const patch = { updatedAt: now };
+    if (typeof data.bookingLink === 'string') {
+      patch.bookingLink = data.bookingLink.trim();
+      patch.bookingLinkUpdatedAt = now;
+    }
+    if (typeof data.activeVertical === 'string' && data.activeVertical.trim()) {
+      patch.activeVertical = data.activeVertical.trim();
+      patch.verticalUpdatedAt = now;
+    }
+    await db.collection('advisor_settings').doc(callerUid).set(patch, { merge: true });
+    return getAdvisorSettings({ callerUid });
+  }
+
+  async function getWorkspace({ callerUid }) {
+    const docNames = [...ALLOWED_WORKSPACE_DOCS];
+    const [snaps, settings, advisorPool] = await Promise.all([
+      Promise.all(docNames.map(name => db.collection('users').doc(callerUid).collection('data').doc(name).get().catch(() => ({ exists: false })))),
+      getAdvisorSettings({ callerUid }),
+      getAdvisorPoolDoc(callerUid),
+    ]);
+    const docs = {};
+    docNames.forEach((name, idx) => {
+      docs[name] = snaps[idx]?.exists ? (snaps[idx].data() || null) : (name === 'nicheAnswers' ? {} : null);
+    });
+    return { advisorPool, settings, docs };
+  }
+
+  async function saveWorkspaceDoc({ callerUid, docName, data = {} }) {
+    if (!ALLOWED_WORKSPACE_DOCS.has(docName)) {
+      const err = new Error(`Unsupported workspace document: ${docName}`);
+      err.code = 'invalid-argument';
+      throw err;
+    }
+    const now = new Date().toISOString();
+    await db.collection('users').doc(callerUid).collection('data').doc(docName).set({
+      ...(data && typeof data === 'object' ? data : {}),
+      updatedAt: now,
+    }, { merge: true });
+
+    if (docName === 'advisorProfile' && Array.isArray(data?.licensedStates)) {
+      await db.collection('advisor_pool').doc(callerUid).set({
+        licensedStates: data.licensedStates,
+        serviceStates: computeServiceStates(data.licensedStates),
+        ...(data.firmName ? { firmName: data.firmName } : {}),
+        ...(Number.isFinite(Number(data.calendarCapacity)) ? { calendarCapacity: Number(data.calendarCapacity) } : {}),
+        updatedAt: now,
+      }, { merge: true }).catch(() => {});
+    }
+
+    return { ok: true, docName, updatedAt: now };
+  }
+
+  async function listOutreachOutcomes({ callerUid, limit = 100 }) {
+    const safeLimit = Math.max(1, Math.min(500, Number(limit) || 100));
+    const snap = await db.collection('outreach_outcomes')
+      .where('advisorUid', '==', callerUid)
+      .limit(safeLimit)
+      .get();
+    return (snap.docs || []).map(d => ({ id: d.id, ...(d.data() || {}) }));
+  }
+
+  async function createOutreachOutcome({ callerUid, data = {} }) {
+    const now = new Date().toISOString();
+    const record = {
+      advisorUid: callerUid,
+      prospectId: data.prospectId || null,
+      nicheId: data.nicheId || null,
+      channel: data.channel || null,
+      stage: data.stage || null,
+      angle: data.angle || null,
+      variantChosen: data.variantChosen || null,
+      editedBeforeSend: Boolean(data.editedBeforeSend),
+      sent: Boolean(data.sent),
+      outcome: data.outcome || null,
+      replyType: null,
+      replyClassification: null,
+      timestamp: data.timestamp || now,
+      createdAt: now,
+    };
+    const ref = await db.collection('outreach_outcomes').add(record);
+    return { id: ref.id, ...record };
+  }
+
   return {
     isOperatorEmail,
     verifyCallerLeadAccess,
@@ -444,6 +730,19 @@ function createFirestoreRepository(db, { operatorAllowlist = DEFAULT_OPERATOR_AL
     applyClickContractsWebhook,
     logAudit,
     logFunnelEvent,
+    getAdvisorPoolDoc,
+    setAdvisorStripeCustomerId,
+    upsertAdvisorBilling,
+    updateBillingByStripeIds,
+    listAssignments,
+    createAssignment,
+    updateAssignment,
+    getWorkspace,
+    saveWorkspaceDoc,
+    getAdvisorSettings,
+    saveAdvisorSettings,
+    listOutreachOutcomes,
+    createOutreachOutcome,
   };
 }
 

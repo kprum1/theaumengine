@@ -39,6 +39,7 @@ const suites = [
   'verify_integrations_wiring.js',
   'verify_property_specs.js',
   'verify_security_hardening.js',
+  'verify_aws_parity.js',
 ];
 
 for (const suite of suites) {

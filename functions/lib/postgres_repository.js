@@ -1,9 +1,40 @@
 'use strict';
 
+const crypto = require('crypto');
 const { applyClickContractsStageUpdate } = require('../click_contracts');
 const { DEFAULT_OPERATOR_ALLOWLIST } = require('./firestore_repository');
 const { computeServiceStates } = require('./routing_sharding');
 const { createSecretsCipher } = require('./secrets_crypto');
+
+const PROPERTY_SPEC_COLUMN_MAP = {
+  sqft:                      'sqft',
+  beds:                      'beds',
+  baths:                     'baths',
+  stories:                   'stories',
+  garageSpaces:              'garage_spaces',
+  buildYear:                 'build_year',
+  lotSqFt:                   'lot_sqft',
+  lotAcres:                  'lot_acres',
+  propertyType:              'property_type',
+  landValue:                 'land_value',
+  buildingValue:             'building_value',
+  annualTax:                 'annual_tax',
+  taxDelinquentYear:         'tax_delinquent_year',
+  salePrice:                 'sale_price',
+  saleDate:                  'sale_date',
+  saleDeedType:              'sale_deed_type',
+  yearsOwned:                'years_owned',
+  homesteadStatus:           'homestead_status',
+  ownerOccupied:             'owner_occupied',
+  subdivision:               'subdivision',
+  schoolDistrict:            'school_district',
+  estimatedEquity:           'estimated_equity',
+  equityPercent:             'equity_percent',
+  openMortgageBalance:       'open_mortgage_balance',
+  avmValue:                  'avm_value',
+  propertyDetailsSource:     'property_details_source',
+  propertyDetailsEnrichedAt: 'property_details_enriched_at',
+};
 
 const MASTER_LEAD_PATCH_COLUMN_MAP = {
   firstName:        'first_name',
@@ -24,6 +55,7 @@ const MASTER_LEAD_PATCH_COLUMN_MAP = {
   estimatedAUM:     'estimated_aum',
   lat:              'lat',
   lng:              'lng',
+  coordsApproximate:'coords_approximate',
   vertical:         'vertical',
   verticals:        'verticals',
   nicheId:          'niche_id',
@@ -37,18 +69,57 @@ const MASTER_LEAD_PATCH_COLUMN_MAP = {
   fitScore:         'fit_score',
   timingScore:      'timing_score',
   priorityScore:    'priority_score',
+  signals:          'signals',
+  reasonCodes:      'reason_codes',
   source:           'source',
+  ...PROPERTY_SPEC_COLUMN_MAP,
+};
+
+const ALLOWED_WORKSPACE_DOCS = new Set([
+  'nicheProfile',
+  'nicheAnswers',
+  'icpConfig',
+  'advisorProfile',
+  'notes',
+  'weeklyCommitments',
+  'clickAnalytics',
+]);
+
+const ALLOWED_ASSIGNMENT_UPDATE_FIELDS = {
+  status:        'status',
+  advisorStatus: 'advisor_status',
+  outcome:       'outcome',
+  replyType:     'reply_type',
+  replyOutcome:  'reply_outcome',
+  notes:         'notes',
 };
 
 function _escapeLikePattern(str) {
   return String(str || '').replace(/[\\%_]/g, ch => `\\${ch}`);
 }
 
+function _numOrNull(v, fallback = null) {
+  if (v === null || v === undefined || v === '') return fallback;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function _isoOrNull(v, fallback = null) {
+  if (!v) return fallback;
+  if (typeof v === 'string') return v;
+  try {
+    return new Date(v).toISOString();
+  } catch (_) {
+    return fallback;
+  }
+}
+
 function _rowToMasterLead(row) {
   if (!row) return null;
   const raw = (row.raw_payload && typeof row.raw_payload === 'object') ? row.raw_payload : {};
   const fullName = row.full_name || raw.fullName || [row.first_name, row.last_name].filter(Boolean).join(' ').trim();
-  return {
+
+  const out = {
     ...raw,
     id:                row.id,
     masterContactId:   raw.masterContactId || null,
@@ -86,26 +157,125 @@ function _rowToMasterLead(row) {
     signals:           row.signals ?? raw.signals ?? [],
     reasonCodes:       Array.isArray(row.reason_codes) ? row.reason_codes : (raw.reasonCodes || []),
     source:            row.source ?? raw.source ?? 'Click Contacts',
-    updatedAt:         row.updated_at ? new Date(row.updated_at).toISOString() : (raw.updatedAt || null),
+    updatedAt:         _isoOrNull(row.updated_at, raw.updatedAt || null),
   };
+
+  // Canonical 27 Real Estate Property Specs
+  const sqft = _numOrNull(row.sqft, _numOrNull(raw.sqft));
+  if (sqft != null) out.sqft = sqft;
+  const beds = _numOrNull(row.beds, _numOrNull(raw.beds));
+  if (beds != null) out.beds = beds;
+  const baths = _numOrNull(row.baths, _numOrNull(raw.baths));
+  if (baths != null) out.baths = baths;
+  const stories = _numOrNull(row.stories, _numOrNull(raw.stories));
+  if (stories != null) out.stories = stories;
+  const garageSpaces = _numOrNull(row.garage_spaces, _numOrNull(raw.garageSpaces));
+  if (garageSpaces != null) out.garageSpaces = garageSpaces;
+  const buildYear = _numOrNull(row.build_year, _numOrNull(raw.buildYear));
+  if (buildYear != null) out.buildYear = buildYear;
+  const lotSqFt = _numOrNull(row.lot_sqft, _numOrNull(raw.lotSqFt));
+  if (lotSqFt != null) out.lotSqFt = lotSqFt;
+  const lotAcres = _numOrNull(row.lot_acres, _numOrNull(raw.lotAcres));
+  if (lotAcres != null) out.lotAcres = lotAcres;
+  const propertyType = row.property_type ?? raw.propertyType ?? null;
+  if (propertyType) out.propertyType = propertyType;
+  const landValue = _numOrNull(row.land_value, _numOrNull(raw.landValue));
+  if (landValue != null) out.landValue = landValue;
+  const buildingValue = _numOrNull(row.building_value, _numOrNull(raw.buildingValue));
+  if (buildingValue != null) out.buildingValue = buildingValue;
+  const annualTax = _numOrNull(row.annual_tax, _numOrNull(raw.annualTax));
+  if (annualTax != null) out.annualTax = annualTax;
+  const taxDelinquentYear = row.tax_delinquent_year ?? raw.taxDelinquentYear ?? null;
+  if (taxDelinquentYear) out.taxDelinquentYear = String(taxDelinquentYear);
+  const salePrice = _numOrNull(row.sale_price, _numOrNull(raw.salePrice));
+  if (salePrice != null) out.salePrice = salePrice;
+  const saleDate = row.sale_date ?? raw.saleDate ?? null;
+  if (saleDate) out.saleDate = String(saleDate);
+  const saleDeedType = row.sale_deed_type ?? raw.saleDeedType ?? null;
+  if (saleDeedType) out.saleDeedType = saleDeedType;
+  const yearsOwned = _numOrNull(row.years_owned, _numOrNull(raw.yearsOwned));
+  if (yearsOwned != null) out.yearsOwned = yearsOwned;
+  const homesteadStatus = row.homestead_status ?? raw.homesteadStatus ?? null;
+  if (homesteadStatus) out.homesteadStatus = homesteadStatus;
+  if (typeof row.owner_occupied === 'boolean') out.ownerOccupied = row.owner_occupied;
+  else if (typeof raw.ownerOccupied === 'boolean') out.ownerOccupied = raw.ownerOccupied;
+  const subdivision = row.subdivision ?? raw.subdivision ?? null;
+  if (subdivision) out.subdivision = subdivision;
+  const schoolDistrict = row.school_district ?? raw.schoolDistrict ?? null;
+  if (schoolDistrict) out.schoolDistrict = String(schoolDistrict);
+  const estimatedEquity = _numOrNull(row.estimated_equity, _numOrNull(raw.estimatedEquity));
+  if (estimatedEquity != null) out.estimatedEquity = estimatedEquity;
+  const equityPercent = _numOrNull(row.equity_percent, _numOrNull(raw.equityPercent));
+  if (equityPercent != null) out.equityPercent = equityPercent;
+  const openMortgageBalance = _numOrNull(row.open_mortgage_balance, _numOrNull(raw.openMortgageBalance));
+  if (openMortgageBalance != null) out.openMortgageBalance = openMortgageBalance;
+  const avmValue = _numOrNull(row.avm_value, _numOrNull(raw.avmValue));
+  if (avmValue != null) out.avmValue = avmValue;
+  const propertyDetailsSource = row.property_details_source ?? raw.propertyDetailsSource ?? null;
+  if (propertyDetailsSource) out.propertyDetailsSource = propertyDetailsSource;
+  const propertyDetailsEnrichedAt = _isoOrNull(row.property_details_enriched_at, raw.propertyDetailsEnrichedAt || null);
+  if (propertyDetailsEnrichedAt) out.propertyDetailsEnrichedAt = propertyDetailsEnrichedAt;
+
+  return out;
 }
 
 function _rowToAssignment(row) {
   if (!row) return null;
+  const extra = (row.extra && typeof row.extra === 'object') ? row.extra : {};
   return {
+    ...extra,
     assignmentId:    row.id,
-    masterLeadId:    row.master_lead_id,
+    masterLeadId:    row.master_lead_id || null,
     ownerUid:        row.owner_uid,
     ownershipStatus: row.ownership_status || 'active',
+    assignedBy:      row.assigned_by || extra.assignedBy || 'RoutingOrchestrator_v1',
     status:          row.status || 'New',
     advisorStatus:   row.advisor_status || null,
     outcome:         row.outcome || null,
     replyType:       row.reply_type || null,
     replyOutcome:    row.reply_outcome || null,
+    notes:           row.notes ?? extra.notes ?? null,
     priorityScore:   row.priority_score != null ? Number(row.priority_score) : null,
-    slaDeadline:     row.sla_deadline ? new Date(row.sla_deadline).toISOString() : null,
-    assignedAt:      row.assigned_at ? new Date(row.assigned_at).toISOString() : null,
-    updatedAt:       row.updated_at ? new Date(row.updated_at).toISOString() : null,
+    slaDeadline:     _isoOrNull(row.sla_deadline),
+    assignedAt:      _isoOrNull(row.assigned_at),
+    updatedAt:       _isoOrNull(row.updated_at),
+  };
+}
+
+function _rowToAdvisorPool(r) {
+  if (!r) return null;
+  return {
+    uid:                  r.uid,
+    email:                r.email,
+    app:                  r.app || 'click_contacts',
+    vertical:             r.vertical || 'real_estate',
+    firmName:             r.firm_name || '',
+    geography:            r.geography || '',
+    nicheIds:             r.niche_ids || [],
+    topNiche:             r.top_niche || '',
+    nicheScore:           r.niche_score != null ? Number(r.niche_score) : 0,
+    nicheDiscoveredAt:    _isoOrNull(r.niche_discovered_at),
+    nicheSource:          r.niche_source || '',
+    licensedStates:       r.licensed_states || [],
+    serviceStates:        (Array.isArray(r.service_states) && r.service_states.length)
+      ? r.service_states
+      : computeServiceStates(r.licensed_states),
+    targetAUMBands:       r.target_aum_bands || [],
+    plan:                 r.plan || 'solo',
+    routingTier:          r.routing_tier || 'standard',
+    activeLeadCap:        r.active_lead_cap ?? 25,
+    activeLeadCount:      r.active_lead_count ?? 0,
+    calendarCapacity:     r.calendar_capacity ?? 8,
+    capPolicy:            r.cap_policy || 'hard',
+    eligibleForRouting:   Boolean(r.eligible_for_routing),
+    stripeSessionId:      r.stripe_session_id || null,
+    stripeCustomerId:     r.stripe_customer_id || null,
+    stripeSubscriptionId: r.stripe_subscription_id || null,
+    subscriptionStatus:   r.subscription_status || null,
+    cancelAtPeriodEnd:    Boolean(r.cancel_at_period_end),
+    currentPeriodEnd:     _isoOrNull(r.current_period_end),
+    billingUpdatedAt:     _isoOrNull(r.billing_updated_at),
+    updatedAt:            _isoOrNull(r.updated_at),
   };
 }
 
@@ -176,6 +346,13 @@ function createPostgresRepository(
                 ml.status AS ml_status, ml.enrichment_status, ml.enrichment_sources,
                 ml.ownership_status AS ml_ownership_status, ml.current_owner_uid,
                 ml.fit_score, ml.timing_score, ml.priority_score AS ml_priority_score,
+                ml.sqft, ml.beds, ml.baths, ml.stories, ml.garage_spaces, ml.build_year,
+                ml.lot_sqft, ml.lot_acres, ml.property_type, ml.land_value, ml.building_value,
+                ml.annual_tax, ml.tax_delinquent_year, ml.sale_price, ml.sale_date,
+                ml.sale_deed_type, ml.years_owned, ml.homestead_status, ml.owner_occupied,
+                ml.subdivision, ml.school_district, ml.estimated_equity, ml.equity_percent,
+                ml.open_mortgage_balance, ml.avm_value, ml.property_details_source,
+                ml.property_details_enriched_at,
                 ml.signals, ml.reason_codes, ml.raw_payload, ml.source, ml.updated_at AS ml_updated_at
          FROM lead_assignments la
          LEFT JOIN master_leads ml ON ml.id = la.master_lead_id
@@ -310,6 +487,9 @@ function createPostgresRepository(
       `LOWER(COALESCE(ml.niche_id, '')) LIKE $1 ESCAPE '\\'`,
       `LOWER(COALESCE(ml.re_niche_id, '')) LIKE $1 ESCAPE '\\'`,
       `LOWER(COALESCE(ml.property_pid, '')) LIKE $1 ESCAPE '\\'`,
+      `LOWER(COALESCE(ml.subdivision, '')) LIKE $1 ESCAPE '\\'`,
+      `LOWER(COALESCE(ml.school_district, '')) LIKE $1 ESCAPE '\\'`,
+      `LOWER(COALESCE(ml.property_type, '')) LIKE $1 ESCAPE '\\'`,
     ];
 
     if (qDigits.length >= 4) {
@@ -413,8 +593,13 @@ function createPostgresRepository(
       if (val === undefined) continue;
       const col = MASTER_LEAD_PATCH_COLUMN_MAP[key];
       if (col) {
-        params.push(val);
-        setClauses.push(`${col} = $${params.length}`);
+        if (col === 'signals') {
+          params.push(JSON.stringify(val));
+          setClauses.push(`${col} = $${params.length}::jsonb`);
+        } else {
+          params.push(val);
+          setClauses.push(`${col} = $${params.length}`);
+        }
       } else {
         extraRaw[key] = val;
       }
@@ -529,12 +714,428 @@ function createPostgresRepository(
     );
   }
 
+  // ── Billing & Advisor Pool Parity ──────────────────────────────────────
+  async function getAdvisorPoolDoc(uid) {
+    if (!uid) return null;
+    const res = await pgPool.query('SELECT * FROM advisor_pool WHERE uid = $1 LIMIT 1', [uid]);
+    return res.rows?.[0] ? _rowToAdvisorPool(res.rows[0]) : null;
+  }
+
+  async function setAdvisorStripeCustomerId(uid, customerId) {
+    if (!uid || !customerId) return;
+    await pgPool.query(
+      `UPDATE advisor_pool SET stripe_customer_id = $2, updated_at = $3 WHERE uid = $1`,
+      [uid, customerId, new Date().toISOString()]
+    );
+  }
+
+  async function upsertAdvisorBilling({
+    email,
+    plan,
+    activeLeadCap,
+    stripeSessionId,
+    stripeCustomerId,
+    stripeSubscriptionId,
+    subscriptionStatus,
+    pendingRecord,
+  }) {
+    const cleanEmail = String(email || '').toLowerCase().trim();
+    if (!cleanEmail) return { activeUpdated: 0, pendingUpserted: false };
+    const now = new Date().toISOString();
+
+    const activeRes = await pgPool.query(
+      `UPDATE advisor_pool
+       SET plan = $2,
+           active_lead_cap = $3,
+           stripe_session_id = COALESCE($4, stripe_session_id),
+           stripe_customer_id = COALESCE($5, stripe_customer_id),
+           stripe_subscription_id = COALESCE($6, stripe_subscription_id),
+           subscription_status = $7,
+           billing_updated_at = $8,
+           updated_at = $8
+       WHERE LOWER(email) = $1`,
+      [cleanEmail, plan, activeLeadCap, stripeSessionId || null, stripeCustomerId || null, stripeSubscriptionId || null, subscriptionStatus, now]
+    );
+
+    const emailKey = cleanEmail.replace('@', '_at_');
+    const p = pendingRecord || {};
+    await pgPool.query(
+      `INSERT INTO advisor_pool_pending (
+         email_key, email, status, stripe_session_id, stripe_customer_id, stripe_subscription_id,
+         subscription_status, plan, amount_paid_cents, source, app, vertical, cohort,
+         niche_ids, licensed_states, service_states, active_lead_cap, calendar_capacity,
+         eligible_for_routing, routing_tier, firm_name, geography, billing_updated_at, created_at, updated_at
+       ) VALUES (
+         $1, $2, $3, $4, $5, $6,
+         $7, $8, $9, $10, $11, $12, $13,
+         $14, $15, $16, $17, $18,
+         $19, $20, $21, $22, $23, $23, $23
+       )
+       ON CONFLICT (email_key) DO UPDATE SET
+         stripe_session_id = COALESCE(EXCLUDED.stripe_session_id, advisor_pool_pending.stripe_session_id),
+         stripe_customer_id = COALESCE(EXCLUDED.stripe_customer_id, advisor_pool_pending.stripe_customer_id),
+         stripe_subscription_id = COALESCE(EXCLUDED.stripe_subscription_id, advisor_pool_pending.stripe_subscription_id),
+         subscription_status = EXCLUDED.subscription_status,
+         plan = EXCLUDED.plan,
+         active_lead_cap = EXCLUDED.active_lead_cap,
+         billing_updated_at = EXCLUDED.billing_updated_at,
+         updated_at = EXCLUDED.updated_at`,
+      [
+        emailKey,
+        cleanEmail,
+        p.status || 'pending_gmail',
+        stripeSessionId || null,
+        stripeCustomerId || null,
+        stripeSubscriptionId || null,
+        subscriptionStatus || 'paid',
+        plan || 'solo',
+        Number(p.amountPaidCents || 0),
+        p.source || 'stripe_checkout',
+        p.app || 'click_contacts',
+        p.vertical || 'real_estate',
+        p.cohort || 'Cohort-2-2026',
+        Array.isArray(p.nicheIds) ? p.nicheIds : [],
+        Array.isArray(p.licensedStates) ? p.licensedStates : [],
+        Array.isArray(p.serviceStates) && p.serviceStates.length ? p.serviceStates : ['ALL'],
+        Number(activeLeadCap || 25),
+        Number(p.calendarCapacity || (plan === 'team' ? 20 : 8)),
+        Boolean(p.eligibleForRouting),
+        p.routingTier || (plan === 'team' ? 'team' : 'standard'),
+        p.firmName || '',
+        p.geography || '',
+        now,
+      ]
+    );
+
+    return { activeUpdated: activeRes.rowCount || 0, pendingUpserted: true };
+  }
+
+  async function updateBillingByStripeIds({ customerId, subscriptionId }, patch = {}) {
+    if (!customerId && !subscriptionId) return 0;
+    const now = new Date().toISOString();
+    const sets = ['billing_updated_at = $1', 'updated_at = $1'];
+    const params = [now];
+
+    if (patch.subscriptionStatus !== undefined) {
+      params.push(patch.subscriptionStatus);
+      sets.push(`subscription_status = $${params.length}`);
+    }
+    if (patch.cancelAtPeriodEnd !== undefined) {
+      params.push(Boolean(patch.cancelAtPeriodEnd));
+      sets.push(`cancel_at_period_end = $${params.length}`);
+    }
+    if (patch.currentPeriodEnd !== undefined) {
+      params.push(patch.currentPeriodEnd);
+      sets.push(`current_period_end = $${params.length}`);
+    }
+    if (patch.eligibleForRouting !== undefined) {
+      params.push(Boolean(patch.eligibleForRouting));
+      sets.push(`eligible_for_routing = $${params.length}`);
+    }
+
+    const whereClauses = [];
+    if (customerId) {
+      params.push(customerId);
+      whereClauses.push(`stripe_customer_id = $${params.length}`);
+    }
+    if (subscriptionId) {
+      params.push(subscriptionId);
+      whereClauses.push(`stripe_subscription_id = $${params.length}`);
+    }
+    const whereSql = whereClauses.join(' OR ');
+
+    const r1 = await pgPool.query(`UPDATE advisor_pool SET ${sets.join(', ')} WHERE ${whereSql}`, params);
+    const r2 = await pgPool.query(`UPDATE advisor_pool_pending SET ${sets.join(', ')} WHERE ${whereSql}`, params);
+    return (r1.rowCount || 0) + (r2.rowCount || 0);
+  }
+
+  // ── Assignments CRUD Parity ────────────────────────────────────────────
+  async function listAssignments({ callerUid, limit = 500 }) {
+    const safeLimit = Math.max(1, Math.min(1000, Number(limit) || 500));
+    const res = await pgPool.query(
+      `SELECT * FROM lead_assignments
+       WHERE owner_uid = $1 AND ownership_status IN ('active', 'pending')
+       ORDER BY assigned_at DESC
+       LIMIT $2`,
+      [callerUid, safeLimit]
+    );
+    return (res.rows || []).map(_rowToAssignment);
+  }
+
+  async function createAssignment({ callerUid, callerEmail, data = {} }) {
+    const isOperator = isOperatorEmail(callerEmail);
+    if (!isOperator && data.masterLeadId) {
+      const err = new Error('Direct masterLeadId assignment is forbidden; use routed leads.');
+      err.code = 'permission-denied';
+      throw err;
+    }
+    const id = `asgn_${crypto.randomBytes(8).toString('hex')}`;
+    const now = new Date().toISOString();
+    const extra = { ...data };
+    delete extra.ownerUid;
+    delete extra.ownershipStatus;
+    delete extra.assignedBy;
+    delete extra.masterLeadId;
+
+    await pgPool.query(
+      `INSERT INTO lead_assignments (
+         id, master_lead_id, owner_uid, ownership_status, assigned_by,
+         status, advisor_status, notes, priority_score, extra, assigned_at, updated_at
+       ) VALUES ($1, $2, $3, 'active', 'saveAlAssignment_v2', $4, $5, $6, $7, $8::jsonb, $9, $9)`,
+      [
+        id,
+        isOperator && data.masterLeadId ? String(data.masterLeadId) : null,
+        callerUid,
+        String(data.status || 'new'),
+        data.advisorStatus ? String(data.advisorStatus) : null,
+        data.notes ? String(data.notes) : null,
+        _numOrNull(data.priorityScore),
+        JSON.stringify(extra),
+        now,
+      ]
+    );
+
+    return {
+      assignmentId: id,
+      masterLeadId: isOperator && data.masterLeadId ? String(data.masterLeadId) : null,
+      ownerUid: callerUid,
+      ownershipStatus: 'active',
+      assignedBy: 'saveAlAssignment_v2',
+      status: String(data.status || 'new'),
+      assignedAt: now,
+      updatedAt: now,
+      ...extra,
+    };
+  }
+
+  async function updateAssignment({ callerUid, callerEmail, assignmentId, patch = {} }) {
+    if (!assignmentId || typeof assignmentId !== 'string') {
+      const err = new Error('assignmentId is required.');
+      err.code = 'invalid-argument';
+      throw err;
+    }
+    const existingRes = await pgPool.query('SELECT * FROM lead_assignments WHERE id = $1 LIMIT 1', [assignmentId]);
+    const existing = existingRes.rows?.[0];
+    if (!existing) {
+      const err = new Error('Assignment not found.');
+      err.code = 'not-found';
+      throw err;
+    }
+    if (!isOperatorEmail(callerEmail) && existing.owner_uid !== callerUid) {
+      const err = new Error('Not authorized to modify this assignment.');
+      err.code = 'permission-denied';
+      throw err;
+    }
+
+    const setClauses = [];
+    const params = [];
+    for (const [key, col] of Object.entries(ALLOWED_ASSIGNMENT_UPDATE_FIELDS)) {
+      if (patch[key] !== undefined) {
+        params.push(patch[key]);
+        setClauses.push(`${col} = $${params.length}`);
+      }
+    }
+    if (!setClauses.length) {
+      return _rowToAssignment(existing);
+    }
+
+    const now = new Date().toISOString();
+    params.push(now);
+    setClauses.push(`updated_at = $${params.length}`);
+    params.push(assignmentId);
+
+    const updatedRes = await pgPool.query(
+      `UPDATE lead_assignments SET ${setClauses.join(', ')} WHERE id = $${params.length} RETURNING *`,
+      params
+    );
+    return _rowToAssignment(updatedRes.rows?.[0] || { ...existing, updated_at: now });
+  }
+
+  // ── Workspace, Settings & Outreach Outcomes Parity ─────────────────────
+  async function getAdvisorSettings({ callerUid }) {
+    const res = await pgPool.query('SELECT * FROM advisor_settings WHERE uid = $1 LIMIT 1', [callerUid]);
+    const row = res.rows?.[0];
+    if (!row) return { bookingLink: null, activeVertical: null };
+    return {
+      bookingLink: row.booking_link || null,
+      activeVertical: row.active_vertical || null,
+      bookingLinkUpdatedAt: _isoOrNull(row.booking_link_updated_at),
+      verticalUpdatedAt: _isoOrNull(row.vertical_updated_at),
+      updatedAt: _isoOrNull(row.updated_at),
+    };
+  }
+
+  async function saveAdvisorSettings({ callerUid, data = {} }) {
+    const now = new Date().toISOString();
+    const bookingLink = typeof data.bookingLink === 'string' ? data.bookingLink.trim() : null;
+    const activeVertical = typeof data.activeVertical === 'string' ? data.activeVertical.trim() : null;
+    await pgPool.query(
+      `INSERT INTO advisor_settings (uid, booking_link, active_vertical, booking_link_updated_at, vertical_updated_at, updated_at)
+       VALUES ($1, $2, COALESCE($3, 'real_estate'), CASE WHEN $2 IS NOT NULL THEN $4 ELSE NULL END, CASE WHEN $3 IS NOT NULL THEN $4 ELSE NULL END, $4)
+       ON CONFLICT (uid) DO UPDATE SET
+         booking_link = COALESCE($2, advisor_settings.booking_link),
+         active_vertical = COALESCE($3, advisor_settings.active_vertical),
+         booking_link_updated_at = CASE WHEN $2 IS NOT NULL THEN $4 ELSE advisor_settings.booking_link_updated_at END,
+         vertical_updated_at = CASE WHEN $3 IS NOT NULL THEN $4 ELSE advisor_settings.vertical_updated_at END,
+         updated_at = $4`,
+      [callerUid, bookingLink, activeVertical, now]
+    );
+    return getAdvisorSettings({ callerUid });
+  }
+
+  async function getWorkspace({ callerUid }) {
+    const [docsRes, caRes, settings, advisorPool] = await Promise.all([
+      pgPool.query('SELECT doc_name, data, updated_at FROM user_workspace_docs WHERE uid = $1', [callerUid]),
+      pgPool.query('SELECT handoffs, updated_at FROM click_analytics WHERE uid = $1 LIMIT 1', [callerUid]),
+      getAdvisorSettings({ callerUid }),
+      getAdvisorPoolDoc(callerUid),
+    ]);
+
+    const docs = {
+      nicheProfile: null,
+      nicheAnswers: {},
+      icpConfig: null,
+      advisorProfile: null,
+      notes: null,
+      weeklyCommitments: null,
+      clickAnalytics: null,
+    };
+    for (const row of (docsRes.rows || [])) {
+      if (ALLOWED_WORKSPACE_DOCS.has(row.doc_name)) {
+        docs[row.doc_name] = row.data;
+      }
+    }
+    if (caRes.rows?.[0]) {
+      docs.clickAnalytics = {
+        ...(docs.clickAnalytics && typeof docs.clickAnalytics === 'object' ? docs.clickAnalytics : {}),
+        handoffs: caRes.rows[0].handoffs || [],
+        updatedAt: _isoOrNull(caRes.rows[0].updated_at),
+      };
+    }
+
+    return { advisorPool, settings, docs };
+  }
+
+  async function saveWorkspaceDoc({ callerUid, docName, data = {} }) {
+    if (!ALLOWED_WORKSPACE_DOCS.has(docName)) {
+      const err = new Error(`Unsupported workspace document: ${docName}`);
+      err.code = 'invalid-argument';
+      throw err;
+    }
+    const now = new Date().toISOString();
+    const payload = { ...(data && typeof data === 'object' ? data : {}), updatedAt: now };
+
+    await pgPool.query(
+      `INSERT INTO user_workspace_docs (uid, doc_name, data, updated_at)
+       VALUES ($1, $2, $3::jsonb, $4)
+       ON CONFLICT (uid, doc_name) DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
+      [callerUid, docName, JSON.stringify(payload), now]
+    );
+
+    if (docName === 'clickAnalytics' && Array.isArray(data?.handoffs)) {
+      await pgPool.query(
+        `INSERT INTO click_analytics (uid, handoffs, updated_at)
+         VALUES ($1, $2::jsonb, $3)
+         ON CONFLICT (uid) DO UPDATE SET handoffs = EXCLUDED.handoffs, updated_at = EXCLUDED.updated_at`,
+        [callerUid, JSON.stringify(data.handoffs), now]
+      );
+    }
+
+    // Safely mirror non-billing routing preferences to advisor_pool (never mutates caps/plan/billing)
+    if (docName === 'advisorProfile' && Array.isArray(data?.licensedStates)) {
+      const serviceStates = computeServiceStates(data.licensedStates);
+      const calCap = Number.isFinite(Number(data.calendarCapacity)) ? Number(data.calendarCapacity) : null;
+      await pgPool.query(
+        `UPDATE advisor_pool
+         SET licensed_states = $2,
+             service_states = $3,
+             firm_name = COALESCE(NULLIF($4, ''), firm_name),
+             calendar_capacity = COALESCE($5, calendar_capacity),
+             updated_at = $6
+         WHERE uid = $1`,
+        [callerUid, data.licensedStates, serviceStates, data.firmName || '', calCap, now]
+      );
+    }
+
+    return { ok: true, docName, updatedAt: now };
+  }
+
+  async function listOutreachOutcomes({ callerUid, limit = 100 }) {
+    const safeLimit = Math.max(1, Math.min(500, Number(limit) || 100));
+    const res = await pgPool.query(
+      `SELECT * FROM outreach_outcomes WHERE advisor_uid = $1 ORDER BY created_at DESC LIMIT $2`,
+      [callerUid, safeLimit]
+    );
+    return (res.rows || []).map(r => ({
+      id: r.id,
+      advisorUid: r.advisor_uid,
+      prospectId: r.prospect_id,
+      nicheId: r.niche_id,
+      channel: r.channel,
+      stage: r.stage,
+      angle: r.angle,
+      variantChosen: r.variant_chosen,
+      editedBeforeSend: Boolean(r.edited_before_send),
+      sent: Boolean(r.sent),
+      outcome: r.outcome,
+      replyType: r.reply_type,
+      replyClassification: r.reply_classification,
+      timestamp: _isoOrNull(r.ts),
+      createdAt: _isoOrNull(r.created_at),
+    }));
+  }
+
+  async function createOutreachOutcome({ callerUid, data = {} }) {
+    const id = `out_${crypto.randomBytes(8).toString('hex')}`;
+    const now = new Date().toISOString();
+    const ts = data.timestamp || now;
+    await pgPool.query(
+      `INSERT INTO outreach_outcomes (
+         id, advisor_uid, prospect_id, niche_id, channel, stage, angle,
+         variant_chosen, edited_before_send, sent, outcome, ts, created_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+      [
+        id,
+        callerUid,
+        data.prospectId || null,
+        data.nicheId || null,
+        data.channel || null,
+        data.stage || null,
+        data.angle || null,
+        data.variantChosen || null,
+        Boolean(data.editedBeforeSend),
+        Boolean(data.sent),
+        data.outcome || null,
+        ts,
+        now,
+      ]
+    );
+    return {
+      id,
+      advisorUid: callerUid,
+      prospectId: data.prospectId || null,
+      nicheId: data.nicheId || null,
+      channel: data.channel || null,
+      stage: data.stage || null,
+      angle: data.angle || null,
+      variantChosen: data.variantChosen || null,
+      editedBeforeSend: Boolean(data.editedBeforeSend),
+      sent: Boolean(data.sent),
+      outcome: data.outcome || null,
+      timestamp: ts,
+      createdAt: now,
+    };
+  }
+
   async function loadRoutingPoolForStates(leadStates = []) {
     const terms = [...new Set([...(leadStates || []).map(s => String(s || '').trim().toUpperCase()).filter(Boolean), 'ALL'])];
     const res = await pgPool.query(
-      `SELECT uid, email, app, vertical, firm_name, niche_ids, licensed_states,
-              service_states, target_aum_bands, active_lead_cap, active_lead_count,
-              calendar_capacity, cap_policy, eligible_for_routing
+      `SELECT uid, email, app, vertical, firm_name, geography, niche_ids, top_niche,
+              niche_score, niche_discovered_at, niche_source, licensed_states,
+              service_states, target_aum_bands, plan, routing_tier, active_lead_cap,
+              active_lead_count, calendar_capacity, cap_policy, eligible_for_routing,
+              stripe_session_id, stripe_customer_id, stripe_subscription_id,
+              subscription_status, cancel_at_period_end, current_period_end, billing_updated_at, updated_at
        FROM advisor_pool
        WHERE eligible_for_routing = TRUE
          AND (service_states && $1::text[] OR COALESCE(array_length(service_states, 1), 0) = 0)`,
@@ -542,24 +1143,7 @@ function createPostgresRepository(
     );
     return (res.rows || []).map(r => ({
       uid: r.uid,
-      data: {
-        uid: r.uid,
-        email: r.email,
-        app: r.app,
-        vertical: r.vertical,
-        firmName: r.firm_name,
-        nicheIds: r.niche_ids || [],
-        licensedStates: r.licensed_states || [],
-        serviceStates: (Array.isArray(r.service_states) && r.service_states.length)
-          ? r.service_states
-          : computeServiceStates(r.licensed_states),
-        targetAUMBands: r.target_aum_bands || [],
-        activeLeadCap: r.active_lead_cap ?? 25,
-        activeLeadCount: r.active_lead_count ?? 0,
-        calendarCapacity: r.calendar_capacity ?? 8,
-        capPolicy: r.cap_policy || 'hard',
-        eligibleForRouting: Boolean(r.eligible_for_routing),
-      },
+      data: _rowToAdvisorPool(r),
     }));
   }
 
@@ -577,14 +1161,31 @@ function createPostgresRepository(
     applyClickContractsWebhook,
     logAudit,
     logFunnelEvent,
+    getAdvisorPoolDoc,
+    setAdvisorStripeCustomerId,
+    upsertAdvisorBilling,
+    updateBillingByStripeIds,
+    listAssignments,
+    createAssignment,
+    updateAssignment,
+    getWorkspace,
+    saveWorkspaceDoc,
+    getAdvisorSettings,
+    saveAdvisorSettings,
+    listOutreachOutcomes,
+    createOutreachOutcome,
     loadRoutingPoolForStates,
   };
 }
 
 module.exports = {
+  PROPERTY_SPEC_COLUMN_MAP,
   MASTER_LEAD_PATCH_COLUMN_MAP,
+  ALLOWED_WORKSPACE_DOCS,
+  ALLOWED_ASSIGNMENT_UPDATE_FIELDS,
   _escapeLikePattern,
   _rowToMasterLead,
   _rowToAssignment,
+  _rowToAdvisorPool,
   createPostgresRepository,
 };

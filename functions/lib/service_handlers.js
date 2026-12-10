@@ -23,6 +23,19 @@ const {
   isConfiguredSecret,
   getIntegrationReadinessReport,
 } = require('./env_config');
+const {
+  buildCheckoutSessionParams,
+  handleStripeWebhookEvent,
+  createCustomerPortalSession,
+} = require('./billing');
+
+function _getStripeClient(env = process.env, injected = null) {
+  if (injected) return injected;
+  const key = env.STRIPE_SECRET_KEY;
+  if (!isConfiguredSecret(key)) return null;
+  const stripeFactory = require('stripe');
+  return stripeFactory(key.trim());
+}
 
 function _serviceError(code, message) {
   const err = new Error(message);
@@ -439,6 +452,143 @@ async function handleClickContractsWebhook({ repo, env, rawBody, signatureHeader
   return { status: 200, body: { ok: true, handoff: result.updatedRecord } };
 }
 
+// ── Portable Billing Handlers (Checkout, Portal, Webhook) ──────────────────
+async function createCheckoutSession({ env = process.env, body = {}, originHeader = '', stripeClient = null }) {
+  const client = _getStripeClient(env, stripeClient);
+  if (!client) {
+    return { status: 503, body: { error: 'Stripe not configured — set STRIPE_SECRET_KEY in environment' } };
+  }
+  try {
+    const sessionParams = await buildCheckoutSessionParams({
+      stripeClient: client,
+      body: body || {},
+      originHeader,
+      env,
+    });
+    const session = await client.checkout.sessions.create(sessionParams);
+    return {
+      status: 200,
+      body: { ok: true, url: session.url, sessionId: session.id, mode: sessionParams.mode },
+    };
+  } catch (err) {
+    return { status: 500, body: { error: err?.message || 'Unable to create Stripe Checkout session.' } };
+  }
+}
+
+async function createBillingPortal({ repo, env = process.env, caller, data = {}, stripeClient = null }) {
+  const client = _getStripeClient(env, stripeClient);
+  if (!client) {
+    throw _serviceError('failed-precondition', 'Stripe billing portal is not active yet.');
+  }
+  try {
+    return await createCustomerPortalSession({
+      stripeClient: client,
+      repo,
+      caller,
+      data: data || {},
+      env,
+    });
+  } catch (err) {
+    if (err?.code) throw err;
+    throw _serviceError('failed-precondition', err?.message || 'Unable to open Stripe Billing Portal.');
+  }
+}
+
+async function handleStripeWebhook({ repo, env = process.env, rawBody = '', signatureHeader = '', stripeClient = null, logger = console }) {
+  const webhookSecret = env.STRIPE_WEBHOOK_SECRET;
+  const client = _getStripeClient(env, stripeClient);
+  if (!client || !isConfiguredSecret(webhookSecret)) {
+    return { status: 503, body: { error: 'Stripe webhook not configured yet' } };
+  }
+  if (!signatureHeader) {
+    return { status: 400, body: { error: 'Missing Stripe-Signature header' } };
+  }
+  let event;
+  try {
+    event = client.webhooks.constructEvent(rawBody, signatureHeader, webhookSecret.trim());
+  } catch (err) {
+    return { status: 400, body: { error: `Webhook Error: ${err.message}` } };
+  }
+  try {
+    const res = await handleStripeWebhookEvent({ event, repo, logger });
+    return { status: 200, body: { ok: true, ...res } };
+  } catch (err) {
+    logger.error('[StripeWebhook] Event processing error:', err?.message || err);
+    return { status: 200, body: { ok: true, warning: 'Event logged with processing error' } };
+  }
+}
+
+// ── Portable Assignment, Workspace, Settings & Outcomes Handlers ───────────
+async function listAssignments({ repo, caller, data = {} }) {
+  const assignments = await repo.listAssignments({
+    callerUid: caller.uid,
+    callerEmail: caller.email,
+    limit: data.limit,
+  });
+  return { ok: true, assignments, count: assignments.length };
+}
+
+async function createAssignment({ repo, caller, data = {} }) {
+  const assignment = await repo.createAssignment({
+    callerUid: caller.uid,
+    callerEmail: caller.email,
+    data: data || {},
+  });
+  return { ok: true, assignment };
+}
+
+async function updateAssignment({ repo, caller, assignmentId, data = {} }) {
+  const assignment = await repo.updateAssignment({
+    callerUid: caller.uid,
+    callerEmail: caller.email,
+    assignmentId,
+    patch: data || {},
+  });
+  return { ok: true, assignment };
+}
+
+async function getWorkspace({ repo, caller }) {
+  const workspace = await repo.getWorkspace({ callerUid: caller.uid });
+  return { ok: true, ...workspace };
+}
+
+async function saveWorkspaceDoc({ repo, caller, docName, data = {} }) {
+  return repo.saveWorkspaceDoc({
+    callerUid: caller.uid,
+    docName,
+    data: data || {},
+  });
+}
+
+async function getSettings({ repo, caller }) {
+  const settings = await repo.getAdvisorSettings({ callerUid: caller.uid });
+  return { ok: true, settings };
+}
+
+async function saveSettings({ repo, caller, data = {} }) {
+  const settings = await repo.saveAdvisorSettings({
+    callerUid: caller.uid,
+    data: data || {},
+  });
+  return { ok: true, settings };
+}
+
+async function listOutcomes({ repo, caller, data = {} }) {
+  const outcomes = await repo.listOutreachOutcomes({
+    callerUid: caller.uid,
+    limit: data.limit,
+  });
+  return { ok: true, outcomes, count: outcomes.length };
+}
+
+async function createOutcome({ repo, caller, data = {} }) {
+  const outcome = await repo.createOutreachOutcome({
+    callerUid: caller.uid,
+    data: data || {},
+  });
+  return { ok: true, outcome };
+}
+
 module.exports = {
   inferVerticalMeta,
   saveCrmConfig,
@@ -453,4 +603,16 @@ module.exports = {
   pushClickContractsHandoff,
   getIntegrationReadiness,
   handleClickContractsWebhook,
+  createCheckoutSession,
+  createBillingPortal,
+  handleStripeWebhook,
+  listAssignments,
+  createAssignment,
+  updateAssignment,
+  getWorkspace,
+  saveWorkspaceDoc,
+  getSettings,
+  saveSettings,
+  listOutcomes,
+  createOutcome,
 };
