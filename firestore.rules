@@ -392,9 +392,10 @@ service cloud.firestore {
 
     function isValidAdvisorSettings(data) {
       return data.keys().hasOnly([
-               'bookingLink', 'bookingLinkUpdatedAt',
+               'uid', 'bookingLink', 'bookingLinkUpdatedAt',
                'activeVertical', 'verticalUpdatedAt', 'updatedAt'
              ])
+          && uidUnchanged()
           && isValidOptionalString(data, 'bookingLink', 512)
           && (!('bookingLinkUpdatedAt' in data) || isValidDateOrTimestamp(data.bookingLinkUpdatedAt))
           && isValidOptionalString(data, 'activeVertical', 64)
@@ -558,7 +559,7 @@ service cloud.firestore {
     match /advisor_settings/{uid} {
       allow read:   if isOwner(uid);
       allow create: if isOwner(uid) && isValidAdvisorSettings(request.resource.data);
-      allow update: if isOwner(uid) && isValidAdvisorSettings(request.resource.data);
+      allow update: if isOwner(uid) && isValidAdvisorSettings(request.resource.data) && uidNotModified();
       allow delete: if false;
     }
 
