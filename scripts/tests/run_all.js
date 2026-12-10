@@ -38,6 +38,7 @@ const suites = [
   'verify_sprint2_scale.js',
   'verify_integrations_wiring.js',
   'verify_property_specs.js',
+  'verify_security_hardening.js',
 ];
 
 for (const suite of suites) {

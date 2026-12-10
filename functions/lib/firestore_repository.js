@@ -1,6 +1,7 @@
 'use strict';
 
 const { applyClickContractsStageUpdate } = require('../click_contracts');
+const { createSecretsCipher } = require('./secrets_crypto');
 
 const DEFAULT_OPERATOR_ALLOWLIST = [
   'kosal@fin-tegration.com',
@@ -45,9 +46,12 @@ async function countQuery(queryRef) {
   return snap.size;
 }
 
-function createFirestoreRepository(db, { operatorAllowlist = DEFAULT_OPERATOR_ALLOWLIST } = {}) {
+function createFirestoreRepository(db, { operatorAllowlist = DEFAULT_OPERATOR_ALLOWLIST, env = process.env, encryptSecrets = null, decryptSecrets = null } = {}) {
   const allowlist = operatorAllowlist.map(e => String(e || '').toLowerCase());
   const isOperatorEmail = (email) => allowlist.includes(String(email || '').toLowerCase());
+  const defaultCipher = (!encryptSecrets || !decryptSecrets) ? createSecretsCipher(env) : null;
+  const _encryptSecrets = encryptSecrets || ((doc, uid) => defaultCipher.encrypt(doc, uid));
+  const _decryptSecrets = decryptSecrets || ((doc, uid) => defaultCipher.decrypt(doc, uid));
 
   async function verifyCallerLeadAccess(callerUid, callerEmail, masterLeadId) {
     if (!masterLeadId || typeof masterLeadId !== 'string') return;
@@ -371,20 +375,22 @@ function createFirestoreRepository(db, { operatorAllowlist = DEFAULT_OPERATOR_AL
   async function loadUserCrmSecrets(uid) {
     const secretRef = db.collection('crm_secrets').doc(uid);
     const secretSnap = await secretRef.get();
-    if (secretSnap.exists) return secretSnap.data() || {};
+    if (secretSnap.exists) return await _decryptSecrets(secretSnap.data() || {}, uid);
 
     const legacyRef = db.collection('users').doc(uid).collection('data').doc('crmIntegrations');
     const legacySnap = await legacyRef.get();
     if (!legacySnap.exists) return {};
 
     const data = legacySnap.data() || {};
-    await secretRef.set(data, { merge: true });
+    const stored = await _encryptSecrets(data, uid);
+    await secretRef.set(stored, { merge: true });
     await legacyRef.delete().catch(() => {});
     return data;
   }
 
   async function saveUserCrmSecrets(uid, nextDoc) {
-    await db.collection('crm_secrets').doc(uid).set(nextDoc);
+    const stored = await _encryptSecrets(nextDoc || {}, uid);
+    await db.collection('crm_secrets').doc(uid).set(stored);
     await db.collection('users').doc(uid).collection('data').doc('crmIntegrations').delete().catch(() => {});
   }
 

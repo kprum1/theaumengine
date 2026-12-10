@@ -3,6 +3,7 @@
 const { applyClickContractsStageUpdate } = require('../click_contracts');
 const { DEFAULT_OPERATOR_ALLOWLIST } = require('./firestore_repository');
 const { computeServiceStates } = require('./routing_sharding');
+const { createSecretsCipher } = require('./secrets_crypto');
 
 const MASTER_LEAD_PATCH_COLUMN_MAP = {
   firstName:        'first_name',
@@ -112,13 +113,17 @@ function createPostgresRepository(
   pgPool,
   {
     operatorAllowlist = DEFAULT_OPERATOR_ALLOWLIST,
-    encryptSecrets = (obj) => obj,
-    decryptSecrets = (obj) => obj,
+    env = process.env,
+    encryptSecrets = null,
+    decryptSecrets = null,
   } = {}
 ) {
   if (!pgPool || typeof pgPool.query !== 'function') {
     throw new Error('createPostgresRepository requires a pg Pool with .query()');
   }
+  const defaultCipher = (!encryptSecrets || !decryptSecrets) ? createSecretsCipher(env) : null;
+  const _encryptSecrets = encryptSecrets || ((doc, uid) => defaultCipher.encrypt(doc, uid));
+  const _decryptSecrets = decryptSecrets || ((doc, uid) => defaultCipher.decrypt(doc, uid));
 
   const allowlist = operatorAllowlist.map(e => String(e || '').toLowerCase());
   const isOperatorEmail = (email) => allowlist.includes(String(email || '').toLowerCase());
@@ -433,11 +438,11 @@ function createPostgresRepository(
   async function loadUserCrmSecrets(uid) {
     const res = await pgPool.query('SELECT secrets FROM crm_secrets WHERE uid = $1 LIMIT 1', [uid]);
     if (!res.rows || res.rows.length === 0) return {};
-    return await decryptSecrets(res.rows[0].secrets || {});
+    return await _decryptSecrets(res.rows[0].secrets || {}, uid);
   }
 
   async function saveUserCrmSecrets(uid, nextDoc) {
-    const stored = await encryptSecrets(nextDoc || {});
+    const stored = await _encryptSecrets(nextDoc || {}, uid);
     const now = new Date().toISOString();
     await pgPool.query(
       `INSERT INTO crm_secrets (uid, secrets, updated_at)

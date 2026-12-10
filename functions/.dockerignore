@@ -1,0 +1,12 @@
+# Never bake secrets, local dev artifacts, or VCS metadata into container images
+.env
+.env.*
+!.env.example
+!env.template
+*serviceAccount*.json
+*credentials*.json
+node_modules
+npm-debug.log*
+.git
+.DS_Store
+*.log

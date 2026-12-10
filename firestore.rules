@@ -1,6 +1,411 @@
 rules_version = '2';
+
+// ============================================================================
+// Assumed Data Model (Project: theaumengine — ClickContacts + The AUM Engine)
+// ============================================================================
+//
+// Collection: advisor_pool_pending/{emailKey}
+//   Document ID: lowercase email with '@' replaced by '_at_'
+//   Written by: Admin SDK / Stripe checkout webhook only (create/delete denied)
+//   Fields:
+//     - status: string ('pending' -> 'promoted', client may only transition once)
+//     - promotedUid: string (must equal request.auth.uid on promotion)
+//     - promotedAt: string (ISO timestamp, <= 64 chars)
+//     - activeLeadCap, routingTier, stripeSessionId, amountPaidCents, cohort, app (immutable by client)
+//
+// Collection: advisor_pool/{uid}
+//   Document ID: Firebase Auth UID
+//   Fields:
+//     - uid: string (required, immutable, == auth.uid)
+//     - email: string (required, immutable, == auth.token.email.lower())
+//     - activeLeadCap: number (immutable by self; operator-editable 0..10000)
+//     - routingTier, capPolicy, capWarningPct, stripeSessionId, stripeCustomerId,
+//       stripeSubscriptionId, subscriptionStatus, amountPaidCents, app, pilotAdvisor,
+//       cohort: immutable by self
+//     - licensedStates: list (<= 60 items)
+//     - serviceStates: list (<= 60 items)
+//     - nicheIds: list (<= 30 items)
+//     - firmName: string (<= 200 chars)
+//     - calendarCapacity: number (0..100)
+//     - topNiche: string (<= 200 chars), nicheScore: number (0..100)
+//     - nicheDiscoveredAt, nicheSource, updatedAt: string/timestamp
+//     - eligibleForRouting: bool (false on create; demo@clickcontacts.com cannot flip)
+//     - onboardingComplete: bool (false on create)
+//
+// Collection: lead_assignments/{id}
+//   Document ID: auto-ID
+//   Fields:
+//     - ownerUid, advisorUid: string (immutable after create; == auth.uid on create)
+//     - masterLeadId: string (FORBIDDEN on client create — prevents master_leads IDOR)
+//     - assignedBy: string ('saveAlAssignment_v2' on client create)
+//     - ownershipStatus: string ('active' on client create)
+//     - status: string ('new' on client create; advisor-updatable)
+//     - advisorStatus, outcome, outcomeAt, replyType, replyOutcome, repliedAt,
+//       advisorFeedback, advisorFeedbackNotes, feedbackAt, updatedAt: advisor-updatable
+//
+// Collection: ed_consent_log/{docId}
+//   Document ID: situationId or consent_<ts> (write-once immutable audit log)
+//   Fields: situationId, consentTimestamp, disclosureVersion, referringAdvisorUid,
+//           intakeMode, consentGiven (must be true), userAgent, savedAt (timestamp)
+//
+// Collection: ed_situations/{docId}
+//   Document ID: ed_<ts>_<rand>
+//   Fields: referringAdvisorUid (== auth.uid on create), assignedAdvisorUid,
+//           status (create: new|pending|draft|in_progress|submitted), statusUpdatedAt,
+//           client intake profile fields (<= 45 keys)
+//
+// Collection: outreach_outcomes/{docId}
+//   Document ID: auto-ID
+//   Fields: advisorUid (== auth.uid, immutable), prospectId, nicheId, channel,
+//           stage, angle, variantChosen, editedBeforeSend, sent, outcome,
+//           replyType, replyClassification, replyLoggedAt, timestamp, createdAt
+//
+// Collection: funnel_events/{docId}
+//   Document ID: auto-ID (append-only)
+//   Fields: advisorUid (== auth.uid), event (string <= 100), <= 20 total keys
+//
+// Collection: operator_presence/{uid}
+//   Document ID: Firebase Auth UID (operator-readable only, delete denied)
+//   Fields: uid, email, displayName, status, lastSeen, loginAt, currentPage, updatedAt
+//
+// Collection: advisor_settings/{uid}
+//   Document ID: Firebase Auth UID (owner read/create/update, delete denied)
+//   Fields: bookingLink, bookingLinkUpdatedAt, activeVertical, verticalUpdatedAt, updatedAt
+//
+// Collection: users/{userId}/{document=**}
+//   Advisor private workspace (owner read/write; nested data/* docs)
+//
+// Collection: sentinel_config/{docId} (authenticated read-only kill-switch)
+// Collections: sentinel_orgs, sentinel_assets, sentinel_findings, sentinel_tasks,
+//              sentinel_runs, sentinel_reports (operator read-only; Admin SDK writes)
+//
+// Collections: master_contacts, master_accounts, master_households, routing_queue,
+//              routing_logs, suppression_registry, manual_review_queue, crm_secrets
+//              (Admin SDK only — all client access denied)
+//
+// Collections: master_leads, prospects, routing_policies (operator read-only)
+// Collection: governance_flags (operator read + resolution update only)
+// Collection: al_assignments (frozen read-only archive; operator or advisorUid owner)
+// Collection: meta (authenticated read-only pipeline summary stats)
+// ============================================================================
+
 service cloud.firestore {
   match /databases/{database}/documents {
+
+    // ================================================================
+    // HELPER FUNCTIONS
+    // ================================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isAuthenticated()
+          && request.auth.token.email_verified == true
+          && request.auth.token.email is string;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isOperator() {
+      return isEmailVerified()
+          && request.auth.token.email.lower() in [
+               'kosal@fin-tegration.com',
+               'kprum1@gmail.com',
+               'kerby@kerbyandcristina.com'
+             ];
+    }
+
+    function userEmailKey() {
+      return request.auth.token.email.lower().replace('@', '_at_');
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data)
+          || request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data)
+          || request.resource.data.uid == resource.data.get('uid', request.auth.uid);
+    }
+
+    function isValidList(val, maxSize) {
+      return val is list && val.size() <= maxSize;
+    }
+
+    function isValidDateOrTimestamp(val) {
+      return (val is string && val.size() <= 64) || val is timestamp;
+    }
+
+    function isValidOptionalString(data, field, maxLen) {
+      return !(field in data)
+          || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidNullableString(data, field, maxLen) {
+      return !(field in data)
+          || data[field] == null
+          || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    // ================================================================
+    // DOMAIN VALIDATORS (used across create & update paths)
+    // ================================================================
+
+    function isValidAdvisorPoolPendingPromotion(data, prev) {
+      return prev.get('status', 'pending') != 'promoted'
+          && data.diff(prev).affectedKeys().hasOnly(['status', 'promotedUid', 'promotedAt'])
+          && data.status == 'promoted'
+          && data.promotedUid == request.auth.uid
+          && isValidDateOrTimestamp(data.promotedAt);
+    }
+
+    function isValidAdvisorPoolCreate(data) {
+      let pendingPath = /databases/$(database)/documents/advisor_pool_pending/$(userEmailKey());
+      let pending = get(pendingPath).data;
+      return exists(pendingPath)
+          && pending.get('status', 'pending') != 'promoted'
+          && data.keys().hasOnly([
+               'uid', 'email', 'app', 'vertical', 'firmName', 'nicheIds',
+               'licensedStates', 'serviceStates', 'geography', 'activeLeadCap',
+               'calendarCapacity', 'eligibleForRouting', 'routingTier', 'cohort',
+               'source', 'stripeSessionId', 'amountPaidCents', 'onboardingComplete',
+               'pilotAdvisor', 'createdAt', 'promotedAt', 'updatedAt'
+             ])
+          && data.uid == request.auth.uid
+          && data.email == request.auth.token.email.lower()
+          && data.get('eligibleForRouting', false) == false
+          && data.get('onboardingComplete', false) == false
+          // Immutable billing / tier / seat fields must match Admin-provisioned pending doc
+          && data.get('activeLeadCap', 25) == pending.get('activeLeadCap', 25)
+          && data.get('routingTier', 'standard') == pending.get('routingTier', 'standard')
+          && data.get('cohort', 'Cohort-2-2026') == pending.get('cohort', 'Cohort-2-2026')
+          && (!('app' in data) || data.app == pending.get('app', 'click_contacts'))
+          && (data.get('stripeSessionId', null) == pending.get('stripeSessionId', null)
+              || (data.get('stripeSessionId', null) == null && pending.get('stripeSessionId', '') == ''))
+          && (data.get('amountPaidCents', 50000) == pending.get('amountPaidCents', 50000)
+              || (pending.get('amountPaidCents', 0) == 0 && data.get('amountPaidCents', 50000) == 50000))
+          // Type & resource exhaustion limits
+          && isValidOptionalString(data, 'firmName', 200)
+          && isValidOptionalString(data, 'geography', 200)
+          && isValidOptionalString(data, 'vertical', 64)
+          && isValidOptionalString(data, 'source', 100)
+          && (!('nicheIds' in data) || isValidList(data.nicheIds, 30))
+          && (!('licensedStates' in data) || isValidList(data.licensedStates, 60))
+          && (!('serviceStates' in data) || isValidList(data.serviceStates, 60))
+          && (!('activeLeadCap' in data) || (data.activeLeadCap is number && data.activeLeadCap >= 0 && data.activeLeadCap <= 5000))
+          && (!('calendarCapacity' in data) || (data.calendarCapacity is number && data.calendarCapacity >= 0 && data.calendarCapacity <= 100))
+          && (!('pilotAdvisor' in data) || data.pilotAdvisor is bool)
+          && (!('createdAt' in data) || isValidDateOrTimestamp(data.createdAt))
+          && (!('promotedAt' in data) || isValidDateOrTimestamp(data.promotedAt))
+          && (!('updatedAt' in data) || isValidDateOrTimestamp(data.updatedAt));
+    }
+
+    function isValidAdvisorPoolOperatorUpdate(data, prev) {
+      let changed = data.diff(prev).affectedKeys();
+      return changed.hasOnly([
+               'activeLeadCap', 'nicheIds', 'eligibleForRouting',
+               'updatedAt', 'updatedBy', 'capPolicy', 'capWarningPct',
+               'serviceStates', 'licensedStates'
+             ])
+          && (!('activeLeadCap' in changed) || (data.activeLeadCap is number && data.activeLeadCap >= 0 && data.activeLeadCap <= 10000))
+          && (!('nicheIds' in changed) || isValidList(data.nicheIds, 30))
+          && (!('eligibleForRouting' in changed) || data.eligibleForRouting is bool)
+          && (!('updatedAt' in changed) || isValidDateOrTimestamp(data.updatedAt))
+          && (!('updatedBy' in changed) || (data.updatedBy is string && data.updatedBy.size() <= 128))
+          && (!('capPolicy' in changed) || (data.capPolicy is string && data.capPolicy.size() <= 64))
+          && (!('capWarningPct' in changed) || (data.capWarningPct is number && data.capWarningPct >= 0 && data.capWarningPct <= 100))
+          && (!('serviceStates' in changed) || isValidList(data.serviceStates, 60))
+          && (!('licensedStates' in changed) || isValidList(data.licensedStates, 60));
+    }
+
+    function isValidAdvisorPoolSelfUpdate(data, prev) {
+      let changed = data.diff(prev).affectedKeys();
+      return changed.hasOnly([
+               'licensedStates', 'serviceStates', 'firmName', 'calendarCapacity',
+               'nicheIds', 'topNiche', 'nicheScore', 'nicheDiscoveredAt',
+               'nicheSource', 'eligibleForRouting', 'onboardingComplete', 'updatedAt'
+             ])
+          && (!('eligibleForRouting' in changed)
+              || (data.eligibleForRouting is bool
+                  && request.auth.token.email is string
+                  && request.auth.token.email.lower() != 'demo@clickcontacts.com'))
+          && (!('onboardingComplete' in changed) || data.onboardingComplete is bool)
+          && (!('licensedStates' in changed) || isValidList(data.licensedStates, 60))
+          && (!('serviceStates' in changed) || isValidList(data.serviceStates, 60))
+          && (!('nicheIds' in changed) || isValidList(data.nicheIds, 30))
+          && (!('calendarCapacity' in changed) || (data.calendarCapacity is number && data.calendarCapacity >= 0 && data.calendarCapacity <= 100))
+          && (!('firmName' in changed) || (data.firmName is string && data.firmName.size() <= 200))
+          && (!('topNiche' in changed) || (data.topNiche is string && data.topNiche.size() <= 200))
+          && (!('nicheScore' in changed) || (data.nicheScore is number && data.nicheScore >= 0 && data.nicheScore <= 100))
+          && (!('nicheDiscoveredAt' in changed) || isValidDateOrTimestamp(data.nicheDiscoveredAt))
+          && (!('nicheSource' in changed) || (data.nicheSource is string && data.nicheSource.size() <= 64))
+          && (!('updatedAt' in changed) || isValidDateOrTimestamp(data.updatedAt));
+    }
+
+    function isValidLeadAssignmentCreate(data) {
+      return data.advisorUid == request.auth.uid
+          && data.ownerUid == request.auth.uid
+          && data.assignedBy == 'saveAlAssignment_v2'
+          && data.ownershipStatus == 'active'
+          && data.status == 'new'
+          && !('masterLeadId' in data)
+          && data.keys().hasOnly([
+               'situationId', 'advisorUid', 'ownerUid', 'brief', 'acceptedAt',
+               'outcome', 'ownershipStatus', 'assignedBy', 'createdAt', 'status'
+             ])
+          && data.situationId is string && data.situationId.size() > 0 && data.situationId.size() <= 128
+          && (!('acceptedAt' in data) || isValidDateOrTimestamp(data.acceptedAt))
+          && isValidNullableString(data, 'outcome', 64)
+          && (!('brief' in data) || data.brief == null || (data.brief is map && data.brief.size() <= 40))
+          && data.createdAt is timestamp;
+    }
+
+    function isValidLeadAssignmentUpdate(data, prev) {
+      let changed = data.diff(prev).affectedKeys();
+      return changed.hasOnly([
+               'advisorStatus', 'status', 'outcome', 'outcomeAt',
+               'replyType', 'replyOutcome', 'repliedAt',
+               'advisorFeedback', 'advisorFeedbackNotes',
+               'feedbackAt', 'updatedAt'
+             ])
+          && (!('advisorStatus' in changed) || (data.advisorStatus is string && data.advisorStatus.size() <= 64))
+          && (!('status' in changed) || (data.status is string && data.status.size() <= 64))
+          && (!('outcome' in changed) || data.outcome == null || (data.outcome is string && data.outcome.size() <= 64))
+          && (!('outcomeAt' in changed) || isValidDateOrTimestamp(data.outcomeAt))
+          && (!('replyType' in changed) || data.replyType == null || (data.replyType is string && data.replyType.size() <= 64))
+          && (!('replyOutcome' in changed) || data.replyOutcome == null || (data.replyOutcome is string && data.replyOutcome.size() <= 64))
+          && (!('repliedAt' in changed) || isValidDateOrTimestamp(data.repliedAt))
+          && (!('advisorFeedback' in changed) || data.advisorFeedback == null || (data.advisorFeedback is string && data.advisorFeedback.size() <= 64))
+          && (!('advisorFeedbackNotes' in changed) || (data.advisorFeedbackNotes is string && data.advisorFeedbackNotes.size() <= 2000))
+          && (!('feedbackAt' in changed) || isValidDateOrTimestamp(data.feedbackAt))
+          && (!('updatedAt' in changed) || isValidDateOrTimestamp(data.updatedAt));
+    }
+
+    function isValidGovernanceFlagResolution(data, prev) {
+      let changed = data.diff(prev).affectedKeys();
+      return changed.hasOnly(['resolvedAt', 'resolvedBy', 'resolution', 'resolvedByUid'])
+          && (!('resolvedAt' in changed) || isValidDateOrTimestamp(data.resolvedAt))
+          && (!('resolvedBy' in changed) || (data.resolvedBy is string && data.resolvedBy.size() <= 200))
+          && (!('resolution' in changed) || (data.resolution is string && data.resolution.size() <= 128))
+          && (!('resolvedByUid' in changed) || data.resolvedByUid == request.auth.uid);
+    }
+
+    function isValidEdConsentLogCreate(data) {
+      return data.keys().hasOnly([
+               'situationId', 'consentTimestamp', 'disclosureVersion',
+               'referringAdvisorUid', 'intakeMode', 'consentGiven',
+               'userAgent', 'savedAt'
+             ])
+          && data.referringAdvisorUid == request.auth.uid
+          && data.consentGiven == true
+          && data.situationId is string && data.situationId.size() > 0 && data.situationId.size() <= 128
+          && isValidDateOrTimestamp(data.consentTimestamp)
+          && data.disclosureVersion is string && data.disclosureVersion.size() > 0 && data.disclosureVersion.size() <= 32
+          && data.intakeMode is string && data.intakeMode.size() > 0 && data.intakeMode.size() <= 32
+          && data.userAgent is string && data.userAgent.size() <= 512
+          && data.savedAt is timestamp;
+    }
+
+    function isValidEdSituationCreate(data) {
+      return data.referringAdvisorUid == request.auth.uid
+          && data.get('assignedAdvisorUid', request.auth.uid) == request.auth.uid
+          && data.status in ['new', 'pending', 'draft', 'in_progress', 'submitted']
+          && data.keys().size() <= 45
+          && isValidOptionalString(data, 'id', 128)
+          && isValidOptionalString(data, 'fullName', 200)
+          && isValidOptionalString(data, 'firstName', 100)
+          && isValidOptionalString(data, 'email', 200)
+          && isValidOptionalString(data, 'phone', 64)
+          && isValidOptionalString(data, 'brief', 5000);
+    }
+
+    function isValidEdSituationUpdate(data, prev) {
+      let changed = data.diff(prev).affectedKeys();
+      return changed.hasOnly(['status', 'assignedAdvisorUid', 'statusUpdatedAt'])
+          && (!('status' in changed) || (data.status is string && data.status.size() > 0 && data.status.size() <= 64))
+          && (data.assignedAdvisorUid == null
+              || data.assignedAdvisorUid == request.auth.uid
+              || data.assignedAdvisorUid == prev.get('assignedAdvisorUid', null))
+          && (!('statusUpdatedAt' in changed) || isValidDateOrTimestamp(data.statusUpdatedAt));
+    }
+
+    function isValidOutreachOutcomeCreate(data) {
+      return data.advisorUid == request.auth.uid
+          && data.keys().size() <= 30
+          && isValidNullableString(data, 'prospectId', 128)
+          && isValidNullableString(data, 'nicheId', 64)
+          && isValidNullableString(data, 'channel', 64)
+          && isValidNullableString(data, 'stage', 64)
+          && isValidNullableString(data, 'angle', 128)
+          && isValidNullableString(data, 'variantChosen', 64)
+          && (!('editedBeforeSend' in data) || data.editedBeforeSend is bool)
+          && (!('sent' in data) || data.sent is bool)
+          && isValidNullableString(data, 'outcome', 64)
+          && isValidNullableString(data, 'replyType', 64)
+          && isValidNullableString(data, 'replyClassification', 64)
+          && (!('timestamp' in data) || isValidDateOrTimestamp(data.timestamp))
+          && (!('createdAt' in data) || isValidDateOrTimestamp(data.createdAt));
+    }
+
+    function isValidOutreachOutcomeUpdate(data, prev) {
+      let changed = data.diff(prev).affectedKeys();
+      return changed.hasOnly(['outcome', 'replyType', 'replyClassification', 'replyLoggedAt'])
+          && (!('outcome' in changed) || data.outcome == null || (data.outcome is string && data.outcome.size() <= 64))
+          && (!('replyType' in changed) || data.replyType == null || (data.replyType is string && data.replyType.size() <= 64))
+          && (!('replyClassification' in changed) || data.replyClassification == null || (data.replyClassification is string && data.replyClassification.size() <= 64))
+          && (!('replyLoggedAt' in changed) || isValidDateOrTimestamp(data.replyLoggedAt));
+    }
+
+    function isValidFunnelEventCreate(data) {
+      return data.advisorUid == request.auth.uid
+          && data.event is string && data.event.size() > 0 && data.event.size() <= 100
+          && data.keys().size() <= 20
+          && isValidOptionalString(data, 'version', 32)
+          && isValidOptionalString(data, 'app', 64)
+          && isValidOptionalString(data, 'vertical', 64)
+          && isValidOptionalString(data, 'advisorEmail', 200)
+          && isValidOptionalString(data, 'sessionId', 128)
+          && isValidOptionalString(data, 'page', 200)
+          && isValidOptionalString(data, 'ts', 64)
+          && (!('tsMs' in data) || data.tsMs is number);
+    }
+
+    function isValidOperatorPresence(data) {
+      return data.keys().hasOnly([
+               'uid', 'email', 'displayName', 'status',
+               'lastSeen', 'loginAt', 'currentPage', 'updatedAt'
+             ])
+          && uidUnchanged()
+          && isValidOptionalString(data, 'email', 200)
+          && isValidOptionalString(data, 'displayName', 128)
+          && (!('status' in data) || data.status in ['online', 'offline', 'idle', 'away'])
+          && (!('lastSeen' in data) || isValidDateOrTimestamp(data.lastSeen))
+          && (!('loginAt' in data) || isValidDateOrTimestamp(data.loginAt))
+          && isValidOptionalString(data, 'currentPage', 64)
+          && (!('updatedAt' in data) || isValidDateOrTimestamp(data.updatedAt));
+    }
+
+    function isValidAdvisorSettings(data) {
+      return data.keys().hasOnly([
+               'bookingLink', 'bookingLinkUpdatedAt',
+               'activeVertical', 'verticalUpdatedAt', 'updatedAt'
+             ])
+          && isValidOptionalString(data, 'bookingLink', 512)
+          && (!('bookingLinkUpdatedAt' in data) || isValidDateOrTimestamp(data.bookingLinkUpdatedAt))
+          && isValidOptionalString(data, 'activeVertical', 64)
+          && (!('verticalUpdatedAt' in data) || isValidDateOrTimestamp(data.verticalUpdatedAt))
+          && (!('updatedAt' in data) || isValidDateOrTimestamp(data.updatedAt));
+    }
+
+    function isValidUserWorkspaceDoc(data, userId) {
+      return data.keys().size() <= 100
+          && (!('uid' in data) || data.uid == userId);
+    }
 
     // ================================================================
     // LAYER 1 — GLOBAL PLATFORM COLLECTIONS
@@ -24,25 +429,21 @@ service cloud.firestore {
       // All advisor master_lead data is served via the getLeadsByIds Cloud Function,
       // which enforces per-doc assignment ownership before returning data.
       // Operator (Admin Dashboard Master Leads Pool) may read directly.
-      // Admin SDK (routing CF, ingest scripts) bypasses rules as usual.
       allow read: if isOperator();
       allow write: if false;  // writes: service account only
     }
     match /lead_assignments/{id} {
       // Advisors can read and update ONLY their own assignments.
-      // Operator (kosal@fin-tegration.com, kprum1@gmail.com, kerby@kerbyandcristina.com) can read all.
-      allow read:   if request.auth != null
-                    && (resource.data.ownerUid == request.auth.uid
-                        || request.auth.token.email in ['kosal@fin-tegration.com', 'kprum1@gmail.com', 'kerby@kerbyandcristina.com']);
-      allow update: if request.auth != null && resource.data.ownerUid == request.auth.uid
-                    && request.resource.data.diff(resource.data).affectedKeys()
-                         .hasOnly(['advisorStatus', 'status', 'outcome', 'outcomeAt',
-                                   'replyType', 'replyOutcome', 'repliedAt',
-                                   'advisorFeedback', 'advisorFeedbackNotes',
-                                   'feedbackAt', 'updatedAt']);
-      // Advisors can create docs for their own intake acceptances (advisorUid must match UID)
-      allow create: if request.auth != null
-                    && request.resource.data.advisorUid == request.auth.uid;
+      // Operator can read all.
+      allow read:   if isOperator()
+                    || (isAuthenticated() && resource.data.ownerUid == request.auth.uid);
+      allow update: if isAuthenticated()
+                    && resource.data.ownerUid == request.auth.uid
+                    && isValidLeadAssignmentUpdate(request.resource.data, resource.data);
+      // Advisors may ONLY create Ed/Al intake acceptances via saveAlAssignment_v2
+      // (masterLeadId strictly forbidden to prevent forging master_leads ownership).
+      allow create: if isAuthenticated()
+                    && isValidLeadAssignmentCreate(request.resource.data);
       allow delete: if false;  // service account only
     }
     match /routing_queue/{id} {
@@ -54,22 +455,15 @@ service cloud.firestore {
       allow write: if false;
     }
     match /governance_flags/{id} {
-      // Operator can read all flags surfaced by runGovernance.
-      // Operator can also write resolvedAt/resolvedBy/resolution (P1 — Mark Resolved).
-      // All other field writes and creates are service-account-only.
-      allow read:   if request.auth != null
-                   && request.auth.token.email in ['kosal@fin-tegration.com', 'kprum1@gmail.com', 'kerby@kerbyandcristina.com'];
-      // update: operator only, restricted to resolution fields
-      allow update: if request.auth != null
-                   && request.auth.token.email in ['kosal@fin-tegration.com', 'kprum1@gmail.com', 'kerby@kerbyandcristina.com']
-                   && request.resource.data.diff(resource.data).affectedKeys()
-                        .hasOnly(['resolvedAt', 'resolvedBy', 'resolution', 'resolvedByUid']);
+      // Operator can read all flags surfaced by runGovernance and mark resolved.
+      allow read:   if isOperator();
+      allow update: if isOperator()
+                    && isValidGovernanceFlagResolution(request.resource.data, resource.data);
       allow create, delete: if false;  // service account only
     }
     match /routing_policies/{id} {
       // Operator can read (inspect/verify weights); writes are service-account-only
-      allow read:  if request.auth != null
-                   && request.auth.token.email in ['kosal@fin-tegration.com', 'kprum1@gmail.com', 'kerby@kerbyandcristina.com'];
+      allow read:  if isOperator();
       allow write: if false;
     }
     match /suppression_registry/{id} {
@@ -87,208 +481,189 @@ service cloud.firestore {
     // ================================================================
     // LAYER 3 — ADVISOR WORKSPACE
     // Authenticated users can only read/write their own documents.
+    // Supports nested data/* docs (advisorProfile, clickAnalytics,
+    // operatorLeadStatuses, nicheProfile, nicheAnswers, icpConfig,
+    // notes, weeklyCommitments).
     // ================================================================
 
     match /users/{userId}/{document=**} {
-      allow read, write: if request.auth != null && request.auth.uid == userId;
+      allow read:   if isOwner(userId);
+      allow create: if isOwner(userId) && isValidUserWorkspaceDoc(request.resource.data, userId);
+      allow update: if isOwner(userId) && isValidUserWorkspaceDoc(request.resource.data, userId);
+      allow delete: if isOwner(userId);
     }
 
     // ================================================================
     // OUTREACH OUTCOMES (Phase C1 — Measurement)
-    // Advisors can create and read their own outcome events.
-    // advisorUid on the document must match the authenticated user.
+    // Advisors can create, read, and classify replies on their own outcomes.
     // ================================================================
     match /outreach_outcomes/{docId} {
-      // Create: anyone auth'd, but advisorUid must equal their UID
-      allow create: if request.auth != null
-                    && request.resource.data.advisorUid == request.auth.uid;
-      // Operator reads all (Admin Dashboard); advisor reads own outcomes only
+      allow create: if isAuthenticated()
+                    && isValidOutreachOutcomeCreate(request.resource.data);
       allow read:   if isOperator()
-                    || (request.auth != null
+                    || (isAuthenticated()
                         && resource.data.advisorUid == request.auth.uid);
-      // Update own outcomes (for reply classification write-back)
-      allow update: if request.auth != null
+      allow update: if isAuthenticated()
                     && resource.data.advisorUid == request.auth.uid
-                    && request.resource.data.diff(resource.data).affectedKeys()
-                         .hasOnly(['outcome', 'replyClassification', 'replyLoggedAt']);
+                    && isValidOutreachOutcomeUpdate(request.resource.data, resource.data);
       allow delete: if false;
     }
 
     // ================================================================
     // OPERATOR PRESENCE (Phase C1 — Admin Dashboard)
-    // Each advisor writes their own presence doc.
-    // Only the operator email can read the full collection.
+    // Each advisor writes their own presence doc; operator reads all.
     // ================================================================
     match /operator_presence/{uid} {
-      allow write: if request.auth != null && request.auth.uid == uid;
-      allow read:  if request.auth != null
-                   && request.auth.token.email in ['kosal@fin-tegration.com', 'kprum1@gmail.com', 'kerby@kerbyandcristina.com'];
+      allow read:   if isOperator();
+      allow create: if isOwner(uid) && isValidOperatorPresence(request.resource.data);
+      allow update: if isOwner(uid) && isValidOperatorPresence(request.resource.data) && uidNotModified();
+      allow delete: if false;
     }
 
     // ================================================================
-    // ADVISOR POOL (routing engine eligibility)
-    // Each advisor writes their own doc; operator can read all.
-    // Operator can also update management fields (cap, niches, eligibility).
+    // ADVISOR POOL PENDING (Stripe post-checkout seat promotion)
+    // Admin SDK / Stripe webhook creates docs keyed by email_at_domain.
+    // Verified matching user may read own pending seat and mark promoted once.
+    // ================================================================
+    match /advisor_pool_pending/{emailKey} {
+      allow read:   if isOperator()
+                    || (isEmailVerified() && userEmailKey() == emailKey);
+      allow update: if isOperator()
+                    || (isEmailVerified()
+                        && userEmailKey() == emailKey
+                        && isValidAdvisorPoolPendingPromotion(request.resource.data, resource.data));
+      allow create, delete: if false;  // Admin SDK / Stripe webhook only
+    }
+
+    // ================================================================
+    // ADVISOR POOL (routing engine eligibility & billing-protected seat)
+    // Create: self-promotion from advisor_pool_pending ONLY (verified email).
+    // Update: strict field allowlists for self (profile/niche) vs operator.
+    // Delete: forbidden from client.
     // ================================================================
     match /advisor_pool/{uid} {
-      // Advisor writes own doc (self-provision)
-      allow write: if request.auth != null && request.auth.uid == uid;
-      // Operator can update any advisor doc — restricted to management fields only
-      allow update: if isOperator()
-                    && request.resource.data.diff(resource.data).affectedKeys()
-                         .hasOnly(['activeLeadCap', 'nicheIds', 'eligibleForRouting',
-                                   'updatedAt', 'updatedBy', 'capPolicy', 'capWarningPct']);
-      allow read:  if request.auth != null
-                   && (request.auth.uid == uid
-                       || request.auth.token.email in ['kosal@fin-tegration.com', 'kprum1@gmail.com', 'kerby@kerbyandcristina.com']);
+      allow read:   if isOperator() || isOwner(uid);
+      allow create: if isOwner(uid)
+                    && isEmailVerified()
+                    && isValidAdvisorPoolCreate(request.resource.data);
+      allow update: if (isOperator() && isValidAdvisorPoolOperatorUpdate(request.resource.data, resource.data))
+                    || (isOwner(uid) && isValidAdvisorPoolSelfUpdate(request.resource.data, resource.data));
+      allow delete: if false;
     }
 
     // ================================================================
-    // ADVISOR SETTINGS — booking link, preferences, cross-device sync
+    // ADVISOR SETTINGS — booking link, vertical preference, cross-device sync
     // Each advisor reads and writes only their own doc.
     // ================================================================
     match /advisor_settings/{uid} {
-      allow read, write: if request.auth != null && request.auth.uid == uid;
+      allow read:   if isOwner(uid);
+      allow create: if isOwner(uid) && isValidAdvisorSettings(request.resource.data);
+      allow update: if isOwner(uid) && isValidAdvisorSettings(request.resource.data);
+      allow delete: if false;
     }
 
     // ================================================================
     // PROSPECTS (Alfred-imported shared pool)
-    // Any authenticated advisor can read.
-    // Writes only from Admin SDK (import script) — not from browser.
+    // Operator-only read; Admin SDK writes only.
     // ================================================================
     match /prospects/{docId} {
-      // Operator-only read. Advisors never query the raw prospects pool directly.
-      // All advisor lead access goes through lead_assignments → master_leads path.
       allow read:  if isOperator();
-      allow write: if false;   // Admin SDK only (bypasses rules)
+      allow write: if false;
     }
 
     // ================================================================
     // CLIENT INTELLIGENCE — ED / Al Collections
-    // Merged from EdAlTim — 2026-04-08 per Vera compliance plan
-    //
-    // PHASE 1 (PILOT): All writes require request.auth != null.
-    // Ed intake is advisor-entered from the authenticated cockpit only.
-    // Public client-facing intake requires a Cloud Function gateway
-    // before enabling unauthenticated writes — see VERA_HANDOFF Phase 2.
     // ================================================================
 
-    // isOperator() — reusable helper (email matches operator account)
-    function isOperator() {
-      return request.auth != null
-          && request.auth.token.email in ['kosal@fin-tegration.com', 'kprum1@gmail.com', 'kerby@kerbyandcristina.com'];
-    }
-
-    // ED CONSENT LOG — write-once audit trail
-    // Phase 1: Only authenticated users (advisor or operator) can create.
-    // Phase 2: Move to Cloud Function gateway for public intake.
+    // ED CONSENT LOG — write-once immutable audit trail
     match /ed_consent_log/{docId} {
-      allow create: if request.auth != null;
-      // Never allow update or delete — immutable audit record
+      allow create: if isAuthenticated()
+                    && isValidEdConsentLogCreate(request.resource.data);
       allow update, delete: if false;
-      // Operator reads all; referring advisor reads their own
-      allow read: if isOperator()
-               || (request.auth != null
-                   && request.auth.uid == resource.data.referringAdvisorUid);
+      allow read:   if isOperator()
+                    || (isAuthenticated()
+                        && request.auth.uid == resource.data.referringAdvisorUid);
     }
 
     // ED SITUATIONS — scoped to referringAdvisorUid or assignedAdvisorUid
-    // Phase 1: Authenticated write only (advisor enters on behalf of client).
-    // Phase 2: Cloud Function gateway accepts public POST, writes via Admin SDK.
     match /ed_situations/{docId} {
-      allow create: if request.auth != null;
-      // Read: assigned/referring advisor or operator only
-      allow read: if isOperator()
-               || (request.auth != null
-                   && (request.auth.uid == resource.data.referringAdvisorUid
-                    || request.auth.uid == resource.data.assignedAdvisorUid));
-      // Status updates: referring OR assigned advisor (both may update during intake flow)
-      allow update: if request.auth != null
+      allow create: if isAuthenticated()
+                    && isValidEdSituationCreate(request.resource.data);
+      allow read:   if isOperator()
+                    || (isAuthenticated()
+                        && (request.auth.uid == resource.data.referringAdvisorUid
+                         || request.auth.uid == resource.data.assignedAdvisorUid));
+      allow update: if isAuthenticated()
                     && (request.auth.uid == resource.data.referringAdvisorUid
                      || request.auth.uid == resource.data.assignedAdvisorUid)
-                    && request.resource.data.diff(resource.data).affectedKeys()
-                         .hasOnly(['status', 'assignedAdvisorUid', 'statusUpdatedAt']);
+                    && isValidEdSituationUpdate(request.resource.data, resource.data);
       allow delete: if false;
     }
 
-    // AL ASSIGNMENTS — Sprint 4: FROZEN ARCHIVE. Read-only. No new writes from the browser.
-    // All 30 docs were migrated to lead_assignments in Sprint 4.
-    // create: if false  — new assignments go to lead_assignments only
-    // update: if false  — all status updates now target lead_assignments
-    // delete: if false  — archive preserved for audit
+    // AL ASSIGNMENTS — Sprint 4: FROZEN ARCHIVE. Read-only.
     match /al_assignments/{docId} {
-      allow create: if false;  // P4: frozen — Sprint 4 migration complete
+      allow create, update, delete: if false;
       allow read: if isOperator()
-               || (request.auth != null
-                   && request.auth.uid == resource.data.advisorUid);
-      allow update: if false;  // P4: frozen — all write-backs now go to lead_assignments
-      allow delete: if false;
+                  || (isAuthenticated()
+                      && request.auth.uid == resource.data.advisorUid);
     }
 
     // ================================================================
     // FUNNEL EVENTS (Phase C3 — Advisor Journey Tracking)
-    // Advisors fire-and-forget their own events; operator reads all.
-    // advisorUid on the document must match the authenticated user.
+    // Append-only event log; advisor writes & reads own, operator reads all.
     // ================================================================
     match /funnel_events/{docId} {
-      // Create: auth'd advisor only; advisorUid must equal their own UID
-      allow create: if request.auth != null
-                    && request.resource.data.advisorUid == request.auth.uid;
-      // Read: operator reads all (for Admin Dashboard 30-day funnel)
-      //       advisor reads their own (for My Activity widget)
+      allow create: if isAuthenticated()
+                    && isValidFunnelEventCreate(request.resource.data);
       allow read:   if isOperator()
-                 || (request.auth != null
-                     && resource.data.advisorUid == request.auth.uid);
-      // Never allow update or delete — immutable event log
+                    || (isAuthenticated()
+                        && resource.data.advisorUid == request.auth.uid);
       allow update, delete: if false;
     }
 
     // ================================================================
-    // SECURITY SENTINEL — sentinel_* collections (Sprint 1)
-    // Read-only from client. Writes are Admin SDK only.
-    // sentinel_config / sentinel_orgs: operator + any authenticated user
-    //   (needed so loadSentinelConfig() can check the feature flag on login)
-    // All other sentinel_* collections: any authenticated user
-    //   (org_id is the logical scope; tighter per-advisor rules in Sprint 2)
+    // SECURITY SENTINEL — sentinel_* collections
+    // Cross-app isolation: sentinel_config stays auth-readable for login
+    // kill-switch check; all operational sentinel_* collections are
+    // operator-only read. All writes are Admin SDK only.
     // ================================================================
 
     match /sentinel_config/{docId} {
-      allow read:  if request.auth != null;
-      allow write: if false; // Admin SDK only
+      allow read:  if isAuthenticated();
+      allow write: if false;
     }
     match /sentinel_orgs/{docId} {
-      allow read:  if request.auth != null;
+      allow read:  if isOperator();
       allow write: if false;
     }
     match /sentinel_assets/{docId} {
-      allow read:  if request.auth != null;
+      allow read:  if isOperator();
       allow write: if false;
     }
     match /sentinel_findings/{docId} {
-      allow read:  if request.auth != null;
+      allow read:  if isOperator();
       allow write: if false;
     }
     match /sentinel_tasks/{docId} {
-      allow read:  if request.auth != null;
+      allow read:  if isOperator();
       allow write: if false;
     }
     match /sentinel_runs/{docId} {
-      allow read:  if request.auth != null;
+      allow read:  if isOperator();
       allow write: if false;
     }
     match /sentinel_reports/{docId} {
-      allow read:  if request.auth != null;
+      allow read:  if isOperator();
       allow write: if false;
     }
 
     // ================================================================
     // META — pipeline summary stats (read by Command Center KPI)
     // Written by scripts/write_pipeline_meta.js (Admin SDK).
-    // Any authenticated user may read (used for Total Prospects KPI).
     // ================================================================
     match /meta/{docId} {
-      allow read:  if request.auth != null;
-      allow write: if false; // Admin SDK only
+      allow read:  if isAuthenticated();
+      allow write: if false;
     }
 
     // ================================================================

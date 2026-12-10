@@ -12,19 +12,32 @@ const DEFAULT_ALLOW_ORIGINS = [
   'https://www.theaumengine.com',
 ];
 
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Cache-Control': 'no-store',
+  'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
+};
+
 function _corsHeaders(origin, env = process.env) {
   const configured = String(env.CORS_ALLOW_ORIGINS || '')
     .split(',')
     .map(s => s.trim())
     .filter(Boolean);
   const allowed = configured.length ? configured : DEFAULT_ALLOW_ORIGINS;
-  const allowOrigin = (origin && allowed.includes(origin)) ? origin : allowed[0];
-  return {
-    'Access-Control-Allow-Origin': allowOrigin,
+  const headers = {
+    ...SECURITY_HEADERS,
     'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type,Authorization,X-ClickContracts-Signature',
     'Vary': 'Origin',
   };
+  if (origin && allowed.includes(origin)) {
+    headers['Access-Control-Allow-Origin'] = origin;
+  } else if (!origin && allowed.length) {
+    headers['Access-Control-Allow-Origin'] = allowed[0];
+  }
+  return headers;
 }
 
 function _mapServiceErrorStatus(err) {

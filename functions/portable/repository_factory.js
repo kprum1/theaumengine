@@ -33,7 +33,7 @@ function createPortableRuntime({ env = process.env, pgPool = null, firebaseAdmin
     }
     return {
       dbBackend: 'postgres',
-      repo: createPostgresRepository(pool),
+      repo: createPostgresRepository(pool, { env }),
       firebaseAuth: firebaseAdmin?.auth ? firebaseAdmin.auth() : null,
       pgPool: pool,
     };
@@ -46,7 +46,7 @@ function createPortableRuntime({ env = process.env, pgPool = null, firebaseAdmin
   const db = admin.firestore();
   return {
     dbBackend: 'firestore',
-    repo: createFirestoreRepository(db),
+    repo: createFirestoreRepository(db, { env }),
     firebaseAuth: admin.auth(),
     pgPool: null,
   };
