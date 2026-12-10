@@ -1147,6 +1147,93 @@ function createPostgresRepository(
     }));
   }
 
+  // ── Rate Limiting & TCPA / DNC Suppression ─────────────────────────────
+  async function consumeRateLimit({ uid, action, bucket, limit }) {
+    const now = new Date().toISOString();
+    const res = await pgPool.query(
+      `INSERT INTO rate_limit_counters (uid, action, bucket, count, updated_at)
+       VALUES ($1, $2, $3, 1, $5)
+       ON CONFLICT (uid, action, bucket) DO UPDATE
+         SET count = rate_limit_counters.count + 1,
+             updated_at = $5
+         WHERE rate_limit_counters.count < $4
+       RETURNING count`,
+      [uid, action, bucket, limit, now]
+    );
+    const row = res.rows?.[0];
+    if (!row) {
+      return { allowed: false, count: limit, limit, remaining: 0, bucket };
+    }
+    const cur = Number(row.count || 1);
+    return {
+      allowed: cur <= limit,
+      count: cur,
+      limit,
+      remaining: Math.max(0, limit - cur),
+      bucket,
+    };
+  }
+
+  async function addSuppressionEntry({ callerUid, callerEmail, data = {} }) {
+    const id = `sup_${crypto.randomBytes(8).toString('hex')}`;
+    const now = new Date().toISOString();
+    const cleanPhone = typeof data.phone === 'string' ? data.phone.replace(/\D/g, '').slice(0, 20) : '';
+    const cleanEmail = typeof data.email === 'string' ? data.email.trim().toLowerCase().slice(0, 200) : '';
+    const record = {
+      id,
+      ownerUid: callerUid,
+      masterLeadId: typeof data.masterLeadId === 'string' && data.masterLeadId.trim() ? data.masterLeadId.trim() : null,
+      prospectId: typeof data.prospectId === 'string' && data.prospectId.trim() ? data.prospectId.trim() : null,
+      assignmentId: typeof data.assignmentId === 'string' && data.assignmentId.trim() ? data.assignmentId.trim() : null,
+      phone: cleanPhone || null,
+      email: cleanEmail || null,
+      reason: String(data.reason || 'tcpa_opt_out').slice(0, 64),
+      notes: typeof data.notes === 'string' ? data.notes.trim().slice(0, 500) : null,
+      suppressedAt: now,
+    };
+
+    await pgPool.query(
+      `INSERT INTO suppression_registry (
+         id, owner_uid, master_lead_id, prospect_id, assignment_id,
+         phone, email, reason, notes, suppressed_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+      [
+        record.id, record.ownerUid, record.masterLeadId, record.prospectId, record.assignmentId,
+        record.phone, record.email, record.reason, record.notes, record.suppressedAt,
+      ]
+    );
+
+    if (record.assignmentId) {
+      await pgPool.query(
+        `UPDATE lead_assignments
+         SET status = 'Do Not Contact', advisor_status = 'Do Not Contact', outcome = 'do_not_contact', updated_at = $3
+         WHERE id = $1 AND ($4::boolean OR owner_uid = $2)`,
+        [record.assignmentId, callerUid, now, isOperatorEmail(callerEmail)]
+      ).catch(() => {});
+    }
+    return record;
+  }
+
+  async function listSuppressionEntries({ callerUid, limit = 200 }) {
+    const safeLimit = Math.max(1, Math.min(500, Number(limit) || 200));
+    const res = await pgPool.query(
+      `SELECT * FROM suppression_registry WHERE owner_uid = $1 ORDER BY suppressed_at DESC LIMIT $2`,
+      [callerUid, safeLimit]
+    );
+    return (res.rows || []).map(r => ({
+      id: r.id,
+      ownerUid: r.owner_uid,
+      masterLeadId: r.master_lead_id,
+      prospectId: r.prospect_id,
+      assignmentId: r.assignment_id,
+      phone: r.phone,
+      email: r.email,
+      reason: r.reason,
+      notes: r.notes,
+      suppressedAt: _isoOrNull(r.suppressed_at),
+    }));
+  }
+
   return {
     backend: 'postgres',
     isOperatorEmail,
@@ -1174,6 +1261,9 @@ function createPostgresRepository(
     saveAdvisorSettings,
     listOutreachOutcomes,
     createOutreachOutcome,
+    consumeRateLimit,
+    addSuppressionEntry,
+    listSuppressionEntries,
     loadRoutingPoolForStates,
   };
 }

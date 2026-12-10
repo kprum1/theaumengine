@@ -28,6 +28,10 @@ const {
   handleStripeWebhookEvent,
   createCustomerPortalSession,
 } = require('./billing');
+const {
+  enforceRateLimit,
+  assertActiveSeat,
+} = require('./rate_limiter');
 
 function _getStripeClient(env = process.env, injected = null) {
   if (injected) return injected;
@@ -106,6 +110,7 @@ function _applyCrmProviderUpdate(existing, data = {}) {
 }
 
 async function saveCrmConfig({ repo, caller, data }) {
+  await assertActiveSeat({ repo, caller });
   const existing = await repo.loadUserCrmSecrets(caller.uid);
   let next;
   try {
@@ -122,7 +127,8 @@ async function getCrmStatus({ repo, caller }) {
   return { ok: true, summary: sanitizeCrmDocSummary(docData) };
 }
 
-async function syncLead({ repo, caller, data }) {
+async function syncLead({ repo, env = process.env, caller, data }) {
+  await assertActiveSeat({ repo, caller });
   const { provider, masterLeadId, lead = {} } = data || {};
   const key = typeof provider === 'string' ? provider.trim().toLowerCase() : '';
   const handler = CRM_DISPATCH[key];
@@ -135,6 +141,8 @@ async function syncLead({ repo, caller, data }) {
   if (!providerCreds || Object.keys(providerCreds).length === 0) {
     throw _serviceError('failed-precondition', `${key} is not configured in Settings yet.`);
   }
+
+  await enforceRateLimit({ repo, caller, action: 'crm_sync', env });
 
   let serverLead = {};
   if (masterLeadId && typeof masterLeadId === 'string') {
@@ -161,6 +169,7 @@ async function syncLead({ repo, caller, data }) {
 }
 
 async function enrichLead({ repo, env = process.env, caller, data }) {
+  await assertActiveSeat({ repo, caller });
   const { masterLeadId, force, includePropertyDetails } = data || {};
   if (!masterLeadId || typeof masterLeadId !== 'string') {
     throw _serviceError('invalid-argument', 'masterLeadId is required.');
@@ -203,6 +212,8 @@ async function enrichLead({ repo, env = process.env, caller, data }) {
     };
   }
 
+  await enforceRateLimit({ repo, caller, action: 'enrich_lead', env });
+
   const result = await enrichLeadRecord(leadData, {
     apolloKey: env.APOLLO_API_KEY,
     pdlKey: env.PDL_API_KEY,
@@ -239,8 +250,10 @@ async function enrichLead({ repo, env = process.env, caller, data }) {
 }
 
 async function extractDeal({ repo, env, caller, data }) {
+  await assertActiveSeat({ repo, caller });
   const { notes, prospect = {}, masterLeadId = null } = data || {};
   await repo.verifyCallerLeadAccess(caller.uid, caller.email, masterLeadId);
+  await enforceRateLimit({ repo, caller, action: 'gemini_extract', env });
   try {
     const extracted = await extractDealFromNotesWithGemini({
       notes,
@@ -253,7 +266,11 @@ async function extractDeal({ repo, env, caller, data }) {
   }
 }
 
-async function generateAdCopy({ env, data }) {
+async function generateAdCopy({ repo = null, env, caller = null, data }) {
+  if (repo && caller) {
+    await assertActiveSeat({ repo, caller });
+    await enforceRateLimit({ repo, caller, action: 'gemini_ad_copy', env });
+  }
   const { targetCity, targetState, nicheName, avgDealValue, conversionNote } = data || {};
   try {
     const adCopy = await generateLocalAdCopyWithGemini({
@@ -271,8 +288,10 @@ async function generateAdCopy({ env, data }) {
 }
 
 async function getStreetView({ repo, env, caller, data }) {
+  await assertActiveSeat({ repo, caller });
   const { lat, lng, address, masterLeadId = null, size } = data || {};
   await repo.verifyCallerLeadAccess(caller.uid, caller.email, masterLeadId);
+  await enforceRateLimit({ repo, caller, action: 'street_view', env });
   try {
     return await fetchStreetViewPreview({
       lat,
@@ -589,6 +608,40 @@ async function createOutcome({ repo, caller, data = {} }) {
   return { ok: true, outcome };
 }
 
+// ── TCPA / DNC Contact Suppression ─────────────────────────────────────────
+async function suppressContact({ repo, caller, data = {} }) {
+  const { masterLeadId, prospectId, assignmentId, phone, email, reason, notes } = data || {};
+  if (!masterLeadId && !prospectId && !phone && !email) {
+    throw _serviceError('invalid-argument', 'Provide at least a prospectId, masterLeadId, phone, or email to suppress.');
+  }
+  if (masterLeadId && typeof masterLeadId === 'string') {
+    await repo.verifyCallerLeadAccess(caller.uid, caller.email, masterLeadId);
+  }
+  const entry = await repo.addSuppressionEntry({
+    callerUid: caller.uid,
+    callerEmail: caller.email,
+    data: { masterLeadId, prospectId, assignmentId, phone, email, reason, notes },
+  });
+  await repo.logAudit('tcpa_dnc_suppressed', {
+    ownerUid: caller.uid,
+    suppressionId: entry.id,
+    masterLeadId: entry.masterLeadId,
+    prospectId: entry.prospectId,
+    reason: entry.reason,
+    agentId: 'suppressContact_v1',
+    detail: `Suppressed contact (${entry.reason})`,
+  });
+  return { ok: true, suppression: entry };
+}
+
+async function listSuppressed({ repo, caller, data = {} }) {
+  const items = await repo.listSuppressionEntries({
+    callerUid: caller.uid,
+    limit: data.limit,
+  });
+  return { ok: true, suppressions: items, count: items.length };
+}
+
 module.exports = {
   inferVerticalMeta,
   saveCrmConfig,
@@ -615,4 +668,6 @@ module.exports = {
   saveSettings,
   listOutcomes,
   createOutcome,
+  suppressContact,
+  listSuppressed,
 };

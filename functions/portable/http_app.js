@@ -47,6 +47,7 @@ function _mapServiceErrorStatus(err) {
     case 'not-found': return 404;
     case 'invalid-argument': return 400;
     case 'failed-precondition': return 412;
+    case 'resource-exhausted': return 429;
     default: return 500;
   }
 }
@@ -256,15 +257,19 @@ function createPortableApp({
       } else if (cleanMethod === 'POST' && cleanPath === '/v1/crm/config') {
         result = await handlers.saveCrmConfig({ repo, caller, data: parsedBody });
       } else if (cleanMethod === 'POST' && cleanPath === '/v1/crm/sync') {
-        result = await handlers.syncLead({ repo, caller, data: parsedBody });
+        result = await handlers.syncLead({ repo, env, caller, data: parsedBody });
       } else if (cleanMethod === 'POST' && cleanPath === '/v1/google/extract-deal') {
         result = await handlers.extractDeal({ repo, env, caller, data: parsedBody });
       } else if (cleanMethod === 'POST' && cleanPath === '/v1/google/ad-copy') {
-        result = await handlers.generateAdCopy({ env, data: parsedBody });
+        result = await handlers.generateAdCopy({ repo, env, caller, data: parsedBody });
       } else if (cleanMethod === 'POST' && cleanPath === '/v1/google/street-view') {
         result = await handlers.getStreetView({ repo, env, caller, data: parsedBody });
       } else if (cleanMethod === 'POST' && cleanPath === '/v1/google/ads-conversions') {
         result = await handlers.exportAds({ repo, env, caller, data: parsedBody });
+      } else if (cleanMethod === 'GET' && cleanPath === '/v1/suppression') {
+        result = await handlers.listSuppressed({ repo, caller, data: queryParams });
+      } else if (cleanMethod === 'POST' && cleanPath === '/v1/suppression') {
+        result = await handlers.suppressContact({ repo, caller, data: parsedBody });
       } else if (cleanMethod === 'POST' && cleanPath === '/v1/click-contracts/handoff') {
         result = await handlers.pushClickContractsHandoff({ repo, env, caller, data: parsedBody });
       } else if ((cleanMethod === 'GET' || cleanMethod === 'POST') && cleanPath === '/v1/admin/readiness') {

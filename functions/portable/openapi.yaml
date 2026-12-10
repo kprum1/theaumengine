@@ -535,6 +535,33 @@ paths:
       responses:
         '200': { description: Batch processed }
         '401': { description: Invalid digest worker signature }
+  /v1/suppression:
+    get:
+      tags: [Workspace]
+      summary: List TCPA / Do-Not-Contact suppression entries for the authenticated caller
+      security: [{ BearerAuth: [] }]
+      responses:
+        '200': { description: Suppressed contacts list }
+    post:
+      tags: [Workspace]
+      summary: Record a TCPA / Do-Not-Contact suppression entry and mark assignment Do Not Contact
+      security: [{ BearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                masterLeadId: { type: string }
+                prospectId: { type: string }
+                assignmentId: { type: string }
+                phone: { type: string }
+                email: { type: string }
+                reason: { type: string, default: tcpa_opt_out }
+                notes: { type: string }
+      responses:
+        '200': { description: Suppression recorded }
   /v1/admin/readiness:
     get:
       tags: [Admin]

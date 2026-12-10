@@ -41,6 +41,7 @@ const suites = [
   'verify_security_hardening.js',
   'verify_aws_parity.js',
   'verify_multi_agent_e2e.js',
+  'verify_gate1_launch_controls.js',
 ];
 
 for (const suite of suites) {

@@ -264,3 +264,29 @@ CREATE TABLE IF NOT EXISTS routing_logs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_routing_logs_ts ON routing_logs (ts DESC);
+
+CREATE TABLE IF NOT EXISTS rate_limit_counters (
+  uid         TEXT NOT NULL,
+  action      TEXT NOT NULL,
+  bucket      TEXT NOT NULL,
+  count       INTEGER NOT NULL DEFAULT 0,
+  updated_at  TIMESTAMPTZ DEFAULT NOW(),
+  PRIMARY KEY (uid, action, bucket)
+);
+
+CREATE TABLE IF NOT EXISTS suppression_registry (
+  id             TEXT PRIMARY KEY,
+  owner_uid      TEXT NOT NULL,
+  master_lead_id TEXT,
+  prospect_id    TEXT,
+  assignment_id  TEXT,
+  phone          TEXT,
+  email          TEXT,
+  reason         TEXT DEFAULT 'tcpa_opt_out',
+  notes          TEXT,
+  suppressed_at  TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_suppression_owner ON suppression_registry (owner_uid, suppressed_at DESC);
+CREATE INDEX IF NOT EXISTS idx_suppression_phone ON suppression_registry (phone) WHERE phone IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_suppression_email ON suppression_registry (email) WHERE email IS NOT NULL;

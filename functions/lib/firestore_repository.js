@@ -717,6 +717,73 @@ function createFirestoreRepository(db, { operatorAllowlist = DEFAULT_OPERATOR_AL
     return { id: ref.id, ...record };
   }
 
+  // ── Rate Limiting & TCPA / DNC Suppression ─────────────────────────────
+  async function consumeRateLimit({ uid, action, bucket, limit }) {
+    const docId = `${uid}__${action}__${bucket}`;
+    const ref = db.collection('rate_limit_counters').doc(docId);
+    const now = new Date().toISOString();
+    if (typeof db.runTransaction === 'function') {
+      return db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        const cur = snap?.exists ? Number(snap.data()?.count || 0) : 0;
+        if (cur >= limit) {
+          return { allowed: false, count: cur, limit, remaining: 0, bucket };
+        }
+        const next = cur + 1;
+        tx.set(ref, { uid, action, bucket, count: next, updatedAt: now }, { merge: true });
+        return { allowed: true, count: next, limit, remaining: Math.max(0, limit - next), bucket };
+      });
+    }
+    const snap = await ref.get().catch(() => ({ exists: false }));
+    const cur = snap?.exists ? Number(snap.data()?.count || 0) : 0;
+    if (cur >= limit) return { allowed: false, count: cur, limit, remaining: 0, bucket };
+    const next = cur + 1;
+    await ref.set({ uid, action, bucket, count: next, updatedAt: now }, { merge: true });
+    return { allowed: true, count: next, limit, remaining: Math.max(0, limit - next), bucket };
+  }
+
+  async function addSuppressionEntry({ callerUid, callerEmail, data = {} }) {
+    const now = new Date().toISOString();
+    const cleanPhone = typeof data.phone === 'string' ? data.phone.replace(/\D/g, '').slice(0, 20) : '';
+    const cleanEmail = typeof data.email === 'string' ? data.email.trim().toLowerCase().slice(0, 200) : '';
+    const record = {
+      ownerUid: callerUid,
+      ownerEmail: String(callerEmail || '').toLowerCase(),
+      masterLeadId: typeof data.masterLeadId === 'string' && data.masterLeadId.trim() ? data.masterLeadId.trim() : null,
+      prospectId: typeof data.prospectId === 'string' && data.prospectId.trim() ? data.prospectId.trim() : null,
+      assignmentId: typeof data.assignmentId === 'string' && data.assignmentId.trim() ? data.assignmentId.trim() : null,
+      phone: cleanPhone || null,
+      email: cleanEmail || null,
+      reason: String(data.reason || 'tcpa_opt_out').slice(0, 64),
+      notes: typeof data.notes === 'string' ? data.notes.trim().slice(0, 500) : null,
+      suppressedAt: now,
+    };
+    const ref = await db.collection('suppression_registry').add(record);
+
+    if (record.assignmentId) {
+      const aRef = db.collection('lead_assignments').doc(record.assignmentId);
+      const aSnap = await aRef.get().catch(() => null);
+      if (aSnap?.exists && (isOperatorEmail(callerEmail) || aSnap.data()?.ownerUid === callerUid)) {
+        await aRef.update({
+          status: 'Do Not Contact',
+          advisorStatus: 'Do Not Contact',
+          outcome: 'do_not_contact',
+          updatedAt: now,
+        }).catch(() => {});
+      }
+    }
+    return { id: ref.id, ...record };
+  }
+
+  async function listSuppressionEntries({ callerUid, limit = 200 }) {
+    const safeLimit = Math.max(1, Math.min(500, Number(limit) || 200));
+    const snap = await db.collection('suppression_registry')
+      .where('ownerUid', '==', callerUid)
+      .limit(safeLimit)
+      .get();
+    return (snap.docs || []).map(d => ({ id: d.id, ...(d.data() || {}) }));
+  }
+
   return {
     isOperatorEmail,
     verifyCallerLeadAccess,
@@ -743,6 +810,9 @@ function createFirestoreRepository(db, { operatorAllowlist = DEFAULT_OPERATOR_AL
     saveAdvisorSettings,
     listOutreachOutcomes,
     createOutreachOutcome,
+    consumeRateLimit,
+    addSuppressionEntry,
+    listSuppressionEntries,
   };
 }
 

@@ -36,6 +36,8 @@ const {
   pushClickContractsHandoff,
   getIntegrationReadiness,
   handleClickContractsWebhook,
+  suppressContact,
+  listSuppressed,
 } = require('./lib/service_handlers');
 const { isConfiguredSecret } = require('./lib/env_config');
 const {
@@ -1321,13 +1323,17 @@ async function _runCallableService(req, handler) {
   try {
     return await handler({ repo, env: process.env, caller, data: req.data || {} });
   } catch (err) {
-    const validCodes = new Set(['invalid-argument', 'permission-denied', 'not-found', 'failed-precondition', 'unauthenticated']);
+    const validCodes = new Set(['invalid-argument', 'permission-denied', 'not-found', 'failed-precondition', 'unauthenticated', 'resource-exhausted']);
     const code = validCodes.has(err?.code) ? err.code : 'failed-precondition';
     throw new functions.https.HttpsError(code, err?.message || 'Service request failed.');
   }
 }
 
 exports.enrichLeadOnDemand = onCall({ enforceAppCheck: false }, (req) => _runCallableService(req, enrichLead));
+
+exports.suppressContact = onCall({ enforceAppCheck: false }, (req) => _runCallableService(req, suppressContact));
+
+exports.listSuppressedContacts = onCall({ enforceAppCheck: false }, (req) => _runCallableService(req, listSuppressed));
 
 // ═══════════════════════════════════════════════════════════════════════════
 // AGENT 13: CRM Integrations (HubSpot, Salesforce, FUB, GHL, kvCORE, Lofty, Pipedrive, Webhook)
