@@ -71,8 +71,22 @@ function _toBuildYear(v) {
 }
 
 function _normalizeSaleDate(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    // ArcGIS epoch milliseconds (e.g. 1721347200000)
+    const dt = new Date(raw);
+    const yr = dt.getUTCFullYear();
+    if (yr >= 1900 && yr <= 2100) {
+      const mo = String(dt.getUTCMonth() + 1).padStart(2, '0');
+      const dy = String(dt.getUTCDate()).padStart(2, '0');
+      return `${yr}-${mo}-${dy}`;
+    }
+    return '';
+  }
   const s = _cleanStr(String(raw ?? ''));
   if (!s || /^0+$/.test(s)) return '';
+  if (/^\d{11,14}$/.test(s)) {
+    return _normalizeSaleDate(Number(s));
+  }
   // YYYYMM (Hennepin GIS format, e.g. "202609")
   const ym6 = s.match(/^(\d{4})(\d{2})$/);
   if (ym6) {
@@ -313,6 +327,138 @@ function extractCarverParcelSpecs(record = {}, options = {}) {
 }
 
 /**
+ * Extract canonical FREE property details from a Washington County MN GIS
+ * GISViewer/Parcels/MapServer/0 parcel record.
+ */
+function extractWashingtonParcelSpecs(record = {}, options = {}) {
+  const hmstdRaw = _cleanStr(record.HOMESTEAD).toUpperCase();
+  const homesteadStatus = hmstdRaw === 'Y' ? 'Homestead'
+    : hmstdRaw === 'N' ? 'Non-Homestead'
+    : (hmstdRaw || '');
+  const ownerOccupied = hmstdRaw === 'Y' ? true : (hmstdRaw === 'N' ? false : undefined);
+  const schoolRaw = _cleanStr(String(record.SCHOOL_DST ?? '')).replace(/^ISD0*/i, '');
+
+  return normalizePropertySpecs({
+    sqft: record.FIN_SQ_FT,
+    buildYear: record.YEAR_BUILT,
+    lotAcres: record.Acres_Poly,
+    lotSqFt: record.sq_ft_Poly,
+    propertyType: _titleCaseWords(record.DWELL_TYPE || record.HOME_STYLE || 'Residential'),
+    landValue: record.EMV_LAND,
+    buildingValue: record.EMV_BLDG,
+    salePrice: record.SALE_VALUE,
+    saleDate: record.SALE_DATE,
+    homesteadStatus,
+    ...(ownerOccupied !== undefined ? { ownerOccupied } : {}),
+    subdivision: _titleCaseWords(record.PLAT_NAME),
+    schoolDistrict: schoolRaw,
+    homeValue: record.EMV_TOTAL,
+    propertyDetailsSource: 'washington_gis',
+  }, options);
+}
+
+/**
+ * Extract canonical FREE property details from a Ramsey County MN GIS
+ * MapRamseyOperationalLayersAll/MapServer/83 parcel point record.
+ */
+function extractRamseyParcelSpecs(record = {}, options = {}) {
+  const hmstdRaw = _cleanStr(record.HomesteadYN).toUpperCase();
+  const homesteadStatus = hmstdRaw === 'Y' ? 'Homestead'
+    : hmstdRaw === 'N' ? 'Non-Homestead'
+    : _titleCaseWords(record.HomesteadDescription);
+  const ownerOccupied = hmstdRaw === 'Y' ? true : (hmstdRaw === 'N' ? false : undefined);
+  const useDescRaw = _cleanStr(record.UseType1).replace(/^[0-9A-Z/]+\s+/, '');
+
+  return normalizePropertySpecs({
+    sqft: record.LivingAreaSquareFeet,
+    beds: record.BedRoom,
+    stories: record.Stories,
+    buildYear: record.YearBuilt,
+    lotAcres: record.ParcelAcresPolygon ?? record.ParcelAcresDeed,
+    lotSqFt: record.ParcelSquareFeet,
+    propertyType: _titleCaseWords(useDescRaw || record.DwellingType || 'Residential'),
+    landValue: record.EMVLand,
+    buildingValue: record.EMVBuilding,
+    annualTax: record.TotalTax,
+    salePrice: record.SalePrice,
+    saleDate: record.LastSaleDate,
+    homesteadStatus,
+    ...(ownerOccupied !== undefined ? { ownerOccupied } : {}),
+    subdivision: _titleCaseWords(record.PlatName),
+    schoolDistrict: _cleanStr(record.SchoolDistrictName || record.SchoolDistrictNumber),
+    homeValue: record.EMVTotal,
+    propertyDetailsSource: 'ramsey_gis',
+  }, options);
+}
+
+/**
+ * Extract canonical FREE property details from a Dakota County MN GIS
+ * DCGIS_OL_PropertyInformation/MapServer/71 tax parcel record.
+ */
+function extractDakotaParcelSpecs(record = {}, options = {}) {
+  const hmstdRaw = _cleanStr(record.HOMESTEAD).toUpperCase();
+  const isHomestead = hmstdRaw.includes('HOMESTEAD') && !hmstdRaw.includes('NON');
+  const homesteadStatus = isHomestead ? 'Homestead'
+    : hmstdRaw.includes('NON') ? 'Non-Homestead'
+    : _titleCaseWords(hmstdRaw);
+  const ownerOccupied = isHomestead ? true : (hmstdRaw.includes('NON') ? false : undefined);
+  const schoolRaw = _cleanStr(String(record.SCHOOL_DST ?? '')).replace(/^0+/, '');
+
+  return normalizePropertySpecs({
+    sqft: record.FNSHD_SF || record.ABOVEGRD_SF,
+    beds: record.BEDS,
+    baths: record.BATH,
+    buildYear: record.YEAR_BUILT ?? record.YRBUILT,
+    lotAcres: record.TOTAL_ACRES,
+    propertyType: _titleCaseWords(record.DWELL_TYPE || record.USE1_DESC || 'Residential'),
+    landValue: record.LANDVAL,
+    buildingValue: record.BLDGVAL,
+    annualTax: record.TOTAL_TAX,
+    salePrice: record.SALE_VALUE,
+    saleDate: record.SALE_DATE,
+    homesteadStatus,
+    ...(ownerOccupied !== undefined ? { ownerOccupied } : {}),
+    subdivision: _titleCaseWords(record.Plat),
+    schoolDistrict: schoolRaw,
+    homeValue: record.TOTALVAL,
+    propertyDetailsSource: 'dakota_gis',
+  }, options);
+}
+
+/**
+ * Extract canonical FREE property details from a Scott County MN GIS
+ * AGOL/SC_PARCELS_AGOL_WM/MapServer/0 parcel record.
+ */
+function extractScottParcelSpecs(record = {}, options = {}) {
+  const hmstdRaw = _cleanStr(record.HomesteadYesNo).toUpperCase();
+  const homesteadStatus = hmstdRaw === 'Y' || hmstdRaw === 'YES' ? 'Homestead'
+    : hmstdRaw === 'N' || hmstdRaw === 'NO' ? 'Non-Homestead'
+    : '';
+  const ownerOccupied = homesteadStatus === 'Homestead' ? true : (homesteadStatus === 'Non-Homestead' ? false : undefined);
+  const totalFinishedSqft = (_toPosInt(record.AGLASqFt) || 0) + (_toPosInt(record.BasementFinishedSqft) || 0);
+  const classClean = _cleanStr(record.Classification).replace(/^[0-9A-Z/()\s-]+?(?=RESIDENTIAL|SINGLE|MULTI|AG)/i, '');
+
+  return normalizePropertySpecs({
+    sqft: totalFinishedSqft || record.AGLASqFt,
+    beds: record.NumBedrooms,
+    baths: record.NumBathRooms,
+    buildYear: record.YearBuilt,
+    lotAcres: record.GISAcres ?? record.DeededAcres,
+    propertyType: _titleCaseWords(record.ArchitectureDesc || classClean || 'Residential'),
+    landValue: record.EMVLand,
+    buildingValue: record.EMVImprove,
+    salePrice: record.LastSalePrice,
+    saleDate: record.LastSaleDate,
+    homesteadStatus,
+    ...(ownerOccupied !== undefined ? { ownerOccupied } : {}),
+    subdivision: _titleCaseWords(record.PlatName),
+    schoolDistrict: _cleanStr(record.SchoolDistrict),
+    homeValue: record.EMVTotal,
+    propertyDetailsSource: 'scott_gis',
+  }, options);
+}
+
+/**
  * Build concise, human-readable drawer signals from property specs without
  * duplicating existing signal lines.
  */
@@ -415,6 +561,10 @@ module.exports = {
   normalizePropertySpecs,
   extractHennepinParcelSpecs,
   extractCarverParcelSpecs,
+  extractWashingtonParcelSpecs,
+  extractRamseyParcelSpecs,
+  extractDakotaParcelSpecs,
+  extractScottParcelSpecs,
   formatPropertySpecSignals,
   mergePropertySignals,
   hasCorePropertySpecs,

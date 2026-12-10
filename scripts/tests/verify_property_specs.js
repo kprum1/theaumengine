@@ -9,6 +9,10 @@ const {
   normalizePropertySpecs,
   extractHennepinParcelSpecs,
   extractCarverParcelSpecs,
+  extractWashingtonParcelSpecs,
+  extractRamseyParcelSpecs,
+  extractDakotaParcelSpecs,
+  extractScottParcelSpecs,
   formatPropertySpecSignals,
   mergePropertySignals,
   hasCorePropertySpecs,
@@ -118,6 +122,93 @@ async function testPropertySpecsNormalizationAndGis() {
   assert.strictEqual(carverSpecs.subdivision, 'Foxwood');
   assert.strictEqual(carverSpecs.schoolDistrict, '112');
   assert.strictEqual(carverSpecs.homesteadStatus, 'Homestead');
+
+  // Washington, Ramsey, Dakota & Scott County MN GIS extractors (with ArcGIS epoch-ms sale dates)
+  const washSpecs = extractWashingtonParcelSpecs({
+    FIN_SQ_FT: 3940,
+    YEAR_BUILT: 2010,
+    Acres_Poly: 1.5,
+    EMV_LAND: 385000,
+    EMV_BLDG: 740000,
+    EMV_TOTAL: 1125000,
+    SALE_VALUE: 950000,
+    SALE_DATE: 1524700800000,
+    HOMESTEAD: 'Y',
+    PLAT_NAME: 'EAGLES WATCH',
+    SCHOOL_DST: 'ISD200',
+  }, { nowYear: 2026 });
+  assert.strictEqual(washSpecs.sqft, 3940);
+  assert.strictEqual(washSpecs.buildYear, 2010);
+  assert.strictEqual(washSpecs.saleDate, '2018-04-26');
+  assert.strictEqual(washSpecs.yearsOwned, 8);
+  assert.strictEqual(washSpecs.schoolDistrict, '200');
+  assert.strictEqual(washSpecs.propertyDetailsSource, 'washington_gis');
+
+  const ramSpecs = extractRamseyParcelSpecs({
+    LivingAreaSquareFeet: 4829,
+    BedRoom: 4,
+    Stories: 1,
+    YearBuilt: 1957,
+    ParcelAcresPolygon: 2.8635,
+    EMVLand: 326200,
+    EMVBuilding: 778400,
+    EMVTotal: 1104600,
+    SalePrice: 1150000,
+    LastSaleDate: 1721347200000,
+    HomesteadYN: 'Y',
+    UseType1: '1A/1B/4BB RESIDENTIAL SINGLE UNIT',
+    SchoolDistrictName: 'White Bear Lake School District',
+  }, { nowYear: 2026 });
+  assert.strictEqual(ramSpecs.sqft, 4829);
+  assert.strictEqual(ramSpecs.beds, 4);
+  assert.strictEqual(ramSpecs.saleDate, '2024-07-19');
+  assert.strictEqual(ramSpecs.yearsOwned, 2);
+  assert.strictEqual(ramSpecs.propertyDetailsSource, 'ramsey_gis');
+
+  const dakSpecs = extractDakotaParcelSpecs({
+    FNSHD_SF: 5532,
+    BEDS: 4,
+    BATH: 3.5,
+    YEAR_BUILT: 1994,
+    TOTAL_ACRES: 0.68,
+    LANDVAL: 237400,
+    BLDGVAL: 1023700,
+    TOTALVAL: 1261100,
+    TOTAL_TAX: 13226,
+    HOMESTEAD: 'FULL HOMESTEAD',
+    USE1_DESC: 'RESIDENTIAL',
+    Plat: 'VICTORIA HIGHLANDS 1ST ADDITION',
+    SCHOOL_DST: '197',
+  }, { nowYear: 2026 });
+  assert.strictEqual(dakSpecs.sqft, 5532);
+  assert.strictEqual(dakSpecs.beds, 4);
+  assert.strictEqual(dakSpecs.baths, 3.5);
+  assert.strictEqual(dakSpecs.annualTax, 13226);
+  assert.strictEqual(dakSpecs.ownerOccupied, true);
+  assert.strictEqual(dakSpecs.propertyDetailsSource, 'dakota_gis');
+
+  const scottSpecs = extractScottParcelSpecs({
+    AGLASqFt: 3549,
+    BasementFinishedSqft: 1580,
+    NumBedrooms: 4,
+    NumBathRooms: 3.5,
+    YearBuilt: 2004,
+    GISAcres: 2.82,
+    EMVLand: 297200,
+    EMVImprove: 758700,
+    EMVTotal: 1055900,
+    LastSalePrice: 1025000,
+    LastSaleDate: '05/22/2026',
+    HomesteadYesNo: 'Y',
+    Classification: '201 1A/4BB(1) RESIDENTIAL SINGLE UNIT',
+    PlatName: 'GREY FOX ESTATES 3RD ADDN',
+    SchoolDistrict: 'ISD 0719 PRIOR LAKE',
+  }, { nowYear: 2026 });
+  assert.strictEqual(scottSpecs.sqft, 5129);
+  assert.strictEqual(scottSpecs.beds, 4);
+  assert.strictEqual(scottSpecs.baths, 3.5);
+  assert.strictEqual(scottSpecs.saleDate, '2026-05-22');
+  assert.strictEqual(scottSpecs.propertyDetailsSource, 'scott_gis');
   assert.strictEqual(carverSpecs.ownerOccupied, true);
   assert.strictEqual(carverSpecs.propertyDetailsSource, 'carver_gis');
 
