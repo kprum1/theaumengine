@@ -75,7 +75,7 @@ function resolveClickContactsFromEmail(env = process.env) {
 
 const INTEGRATION_KEY_SPECS = [
   { key: 'PDL_API_KEY', group: 'Enrichment', kind: 'secret', required: true, note: 'Primary waterfall contact enrichment' },
-  { key: 'APOLLO_API_KEY', group: 'Enrichment', kind: 'secret', required: true, note: 'B2B enrichment (replace expired 401 key)' },
+  { key: 'APOLLO_API_KEY', group: 'Enrichment', kind: 'secret', required: true, note: 'B2B contact enrichment' },
   { key: 'BATCHDATA_API_KEY', group: 'Skip-Trace & Property Details (Optional)', kind: 'secret', required: false, note: 'Primary residential skip-trace + property specs (sqft/beds/baths/equity)' },
   { key: 'REALESTATEAPI_KEY', group: 'Skip-Trace & Property Details (Optional)', kind: 'secret', required: false, note: 'Fallback residential skip-trace + property specs (sqft/beds/baths/equity)' },
   { key: 'RENTCAST_API_KEY', group: 'Property Details (Optional)', kind: 'secret', required: false, note: 'Lightweight property attributes fallback (living sqft, beds, baths, lot size, tax)' },
@@ -90,6 +90,7 @@ const INTEGRATION_KEY_SPECS = [
   { key: 'CLICK_CONTACTS_FROM_EMAIL', group: 'Custom Domain', kind: 'email', required: false, note: 'Branded sender (e.g. hello@clickcontacts.com once verified in Resend)' },
   { key: 'CLICK_CONTACTS_APP_URL', group: 'Custom Domain', kind: 'url', required: false, note: 'Primary Click Contacts URL (defaults to https://click-contacts.web.app)' },
   { key: 'DIGEST_WORKER_SECRET', group: 'Scale Fan-Out', kind: 'secret', required: false, note: 'HMAC secret for Cloud Tasks / AWS SQS digest worker' },
+  { key: 'CRM_ENCRYPTION_KEY', group: 'Security', kind: 'secret', required: true, note: '32-byte AES-256-GCM key for encrypting brokerage CRM credentials at rest' },
   { key: 'CLICK_CONTRACTS_WEBHOOK_SECRET', group: 'Click Contracts', kind: 'secret', required: true, note: 'Shared HMAC-SHA256 secret with Kerby team (inbound + outbound)' },
   { key: 'CLICK_CONTRACTS_OUTBOUND_WEBHOOK_URL', group: 'Click Contracts', kind: 'url', required: false, note: 'Partner HTTPS endpoint for server-to-server deal handoff push' },
   { key: 'STRIPE_SECRET_KEY', group: 'Billing', kind: 'secret', required: true, note: 'Live Stripe secret key (sk_live_... or sk_test_...)' },
@@ -169,6 +170,10 @@ function getIntegrationReadinessReport(env = process.env) {
       workerUrl: `${DEFAULT_FUNCTIONS_BASE_URL}/processDailyDigestBatch`,
       clickContactsFromEmail: resolveClickContactsFromEmail(env),
       clickContactsAppUrl: resolveClickContactsAppUrl(env),
+    },
+    security: {
+      crmEncryptionReady: byKey.CRM_ENCRYPTION_KEY,
+      crmEncryptionRequired: String(env.CRM_ENCRYPTION_REQUIRED || '').trim().toLowerCase() === 'true',
     },
   };
 

@@ -109,6 +109,15 @@ async function testRateLimitingAndSeatGate() {
     assert.strictEqual(blockedRes.status, 403, 'Canceled subscription must be blocked from paid endpoints');
     assert.ok(JSON.parse(blockedRes.body).error.toLowerCase().includes('paused'));
 
+    // Canceled subscriber MUST also be blocked from Click Contracts outbound handoff push
+    const blockedHandoff = await app.handleRequest({
+      method: 'POST',
+      path: '/v1/click-contracts/handoff',
+      headers: { authorization: 'Bearer canceled' },
+      rawBody: JSON.stringify({ handoff: { id: 'cc_blocked', name: 'Paused Test' } }),
+    });
+    assert.strictEqual(blockedHandoff.status, 403, 'Canceled subscription must be blocked from outbound Click Contracts push');
+
     // Active subscriber gets 2 allowed requests, 3rd hits HTTP 429 (resource-exhausted)
     const r1 = await app.handleRequest({
       method: 'POST',

@@ -20,8 +20,21 @@
 const fs = require('fs');
 const path = require('path');
 const admin = require(path.join(__dirname, '../functions/node_modules/firebase-admin'));
-const { enrichLeadRecord } = require('../functions/enrichment');
+const { enrichLeadRecord, isExplicitEntityName } = require('../functions/enrichment');
 const { isConfiguredSecret } = require('../functions/lib/env_config');
+
+const COMMERCIAL_HINT_REGEX = /\b(applewood|artessa|zvago|summerhill|senior|assisted|living|care\s+center|nursing|apartments?|apts?|condo|coop|co-op|village|plaza|mall|center|centre|parkway|church|school|hospital|clinic|hotel|motel|resort|golf|country\s+club|marina|storage|warehouse|industrial|commercial|office|retail|mn\s+dot|mndot|metropolitan|housing|redevelopment|authority|railroad|railway|cemetery)\b/i;
+
+function isLikelyCommercialOrEntity(d = {}) {
+  const first = String(d.firstName || '').trim();
+  const last = String(d.lastName || '').trim();
+  const full = String(d.fullName || `${first} ${last}`).trim();
+  if (isExplicitEntityName(first, last) || isExplicitEntityName(full, '')) return true;
+  if (COMMERCIAL_HINT_REGEX.test(full)) return true;
+  const pt = String(d.propertyType || '').toLowerCase();
+  if (/commercial|industrial|exempt|apartment|institutional|agricultural|vacant\s+commercial/i.test(pt)) return true;
+  return false;
+}
 
 function loadFunctionsEnv(envPath = path.join(__dirname, '../functions/.env')) {
   const out = { ...process.env };
@@ -51,11 +64,13 @@ function parseArgs(argv = process.argv.slice(2)) {
     concurrency: 3,
     delayMs: 250,
     includePropertyDetails: true,
+    includeCommercial: false,
   };
   for (const arg of argv) {
     if (arg === '--apply') opts.dryRun = false;
     else if (arg === '--dry-run') opts.dryRun = true;
     else if (arg === '--no-property-details') opts.includePropertyDetails = false;
+    else if (arg === '--include-commercial') opts.includeCommercial = true;
     else if (arg.startsWith('--state=')) opts.state = arg.slice('--state='.length).trim().toUpperCase();
     else if (arg.startsWith('--limit=')) opts.limit = Math.max(1, Number(arg.slice('--limit='.length)) || 1500);
     else if (arg.startsWith('--min-value=')) opts.minValue = Math.max(0, Number(arg.slice('--min-value='.length)) || 0);
@@ -109,6 +124,7 @@ async function main() {
     .get();
 
   const candidates = [];
+  let skippedEntities = 0;
   for (const doc of snap.docs) {
     const d = doc.data() || {};
     if (opts.state && String(d.state || '').toUpperCase() !== opts.state) continue;
@@ -118,12 +134,20 @@ async function main() {
     const hasEmail = Boolean(d.email && String(d.email).trim());
     if (hasPhone && hasEmail) continue;
     if (!d.propertyAddress && !d.address) continue;
-    candidates.push({ id: doc.id, ref: doc.ref, data: d, hasPhone, hasEmail });
+    if (!opts.includeCommercial && isLikelyCommercialOrEntity(d)) {
+      skippedEntities++;
+      continue;
+    }
+    const hasSqft = Number(d.sqft || 0) > 0;
+    const isHomestead = /homestead/i.test(String(d.homesteadStatus || '')) && !/non/i.test(String(d.homesteadStatus || ''));
+    candidates.push({ id: doc.id, ref: doc.ref, data: d, hasPhone, hasEmail, hasSqft, isHomestead });
   }
 
-  // Prioritize leads with NO phone first, then highest homeValue
+  // Prioritize residential homeowners (GIS-verified sqft / homestead, missing phone) then highest homeValue
   candidates.sort((a, b) => {
     if (a.hasPhone !== b.hasPhone) return a.hasPhone ? 1 : -1;
+    if (a.hasSqft !== b.hasSqft) return a.hasSqft ? -1 : 1;
+    if (a.isHomestead !== b.isHomestead) return a.isHomestead ? -1 : 1;
     return Number(b.data.homeValue || 0) - Number(a.data.homeValue || 0);
   });
 
@@ -131,7 +155,7 @@ async function main() {
   const estLowUsd = (batchList.length * 0.10).toFixed(2);
   const estHighUsd = (batchList.length * 0.15).toFixed(2);
 
-  console.log(`\nEligible ${opts.state} real_estate leads missing contact info: ${candidates.length.toLocaleString()}`);
+  console.log(`\nEligible ${opts.state} residential real_estate leads missing contact info: ${candidates.length.toLocaleString()} (filtered ${skippedEntities.toLocaleString()} commercial/entity parcels)`);
   console.log(`Selected batch: ${batchList.length.toLocaleString()} leads (est. skip-trace API cost: $${estLowUsd}–$${estHighUsd})`);
 
   if (opts.dryRun) {

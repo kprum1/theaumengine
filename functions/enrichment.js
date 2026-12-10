@@ -278,12 +278,42 @@ async function enrichWithPDL(lead, apiKey) {
   };
 }
 
+function _inspectSkipTracePhones(phones = [], personMeta = {}) {
+  const list = Array.isArray(phones) ? phones.filter(Boolean) : [];
+  const personLitigator = Boolean(
+    personMeta?.litigator === true ||
+    personMeta?.tcpaLitigator === true ||
+    personMeta?.isLitigator === true ||
+    list.some(p => p.litigator === true || p.tcpaLitigator === true || p.tcpaFlag === true)
+  );
+  const personDnc = Boolean(
+    personMeta?.dnc === true ||
+    personMeta?.doNotCall === true ||
+    personMeta?.dncFlag === true ||
+    personMeta?.isDnc === true
+  );
+  const safe = list.filter(p =>
+    p.dncFlag !== true &&
+    p.dnc !== true &&
+    p.doNotCall !== true &&
+    p.tcpaFlag !== true &&
+    p.litigator !== true &&
+    p.tcpaLitigator !== true
+  );
+  const allPhonesDnc = list.length > 0 && safe.length === 0;
+  const dnc = personDnc || allPhonesDnc;
+  const litigator = personLitigator;
+  if (litigator || personDnc) {
+    return { phone: '', dnc: true, litigator };
+  }
+  const mobile = safe.find(p => /mobile|wireless|cell/i.test(String(p.lineType || p.type || '')));
+  const chosen = mobile || safe[0];
+  const phone = typeof chosen === 'string' ? chosen : cleanStr(chosen?.number || chosen?.phone);
+  return { phone, dnc, litigator };
+}
+
 function _pickPreferredPhone(phones = []) {
-  const safe = phones.filter(p => p && p.dncFlag !== true && p.tcpaFlag !== true);
-  const pool = safe.length ? safe : [];
-  const mobile = pool.find(p => /mobile|wireless|cell/i.test(String(p.lineType || p.type || '')));
-  const chosen = mobile || pool[0];
-  return typeof chosen === 'string' ? chosen : cleanStr(chosen?.number || chosen?.phone);
+  return _inspectSkipTracePhones(phones).phone;
 }
 
 /**
@@ -340,12 +370,25 @@ async function enrichWithSkipTrace(lead, options = {}) {
       if (!matchedPerson) {
         batchDataMiss = { provider: 'batchdata', matched: false, rejected: 'name_mismatch' };
       } else {
-        const phone = _pickPreferredPhone(Array.isArray(matchedPerson.phones) ? matchedPerson.phones : []);
+        const phoneAudit = _inspectSkipTracePhones(
+          Array.isArray(matchedPerson.phones) ? matchedPerson.phones : [],
+          matchedPerson
+        );
+        const phone = phoneAudit.phone;
         const email = cleanStr(
           typeof matchedPerson.emails?.[0] === 'string'
             ? matchedPerson.emails[0]
             : matchedPerson.emails?.[0]?.address
         );
+        if (phoneAudit.litigator || (phoneAudit.dnc && !phone && !email)) {
+          return {
+            provider: 'batchdata',
+            matched: false,
+            dnc: true,
+            litigator: phoneAudit.litigator,
+            reason: phoneAudit.litigator ? 'tcpa_litigator' : 'federal_dnc',
+          };
+        }
         if (phone || email) {
           return {
             provider: 'batchdata',
@@ -354,6 +397,8 @@ async function enrichWithSkipTrace(lead, options = {}) {
             lastName:  cleanStr(matchedPerson.lastName),
             phone,
             email,
+            ...(phoneAudit.dnc ? { dnc: true } : {}),
+            ...(phoneAudit.litigator ? { litigator: true } : {}),
           };
         }
         batchDataMiss = { provider: 'batchdata', matched: false, status: resp.status };
@@ -388,8 +433,22 @@ async function enrichWithSkipTrace(lead, options = {}) {
       return { provider: 'realestateapi', matched: false, rejected: 'name_mismatch', ...(batchDataMiss ? { fallbackFrom: batchDataMiss } : {}) };
     }
   }
-  const phone = _pickPreferredPhone(Array.isArray(d.phones) ? d.phones : []);
+  const phoneAudit = _inspectSkipTracePhones(
+    Array.isArray(d.phones) ? d.phones : [],
+    { ...(d.owner || {}), dnc: d.dnc, doNotCall: d.doNotCall, litigator: d.litigator, tcpaLitigator: d.tcpaLitigator }
+  );
+  const phone = phoneAudit.phone;
   const email = cleanStr(typeof d.emails?.[0] === 'string' ? d.emails[0] : d.emails?.[0]?.address);
+  if (phoneAudit.litigator || (phoneAudit.dnc && !phone && !email)) {
+    return {
+      provider: 'realestateapi',
+      matched: false,
+      dnc: true,
+      litigator: phoneAudit.litigator,
+      reason: phoneAudit.litigator ? 'tcpa_litigator' : 'federal_dnc',
+      ...(batchDataMiss ? { fallbackFrom: batchDataMiss.provider } : {}),
+    };
+  }
   return {
     provider: 'realestateapi',
     matched: Boolean(phone || email),
@@ -397,6 +456,8 @@ async function enrichWithSkipTrace(lead, options = {}) {
     lastName:  cleanStr(d.owner?.lastName),
     phone,
     email,
+    ...(phoneAudit.dnc ? { dnc: true } : {}),
+    ...(phoneAudit.litigator ? { litigator: true } : {}),
     ...(batchDataMiss ? { fallbackFrom: batchDataMiss.provider } : {}),
   };
 }

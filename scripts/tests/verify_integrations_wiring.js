@@ -119,12 +119,17 @@ async function run() {
     STRIPE_SECRET_KEY: 'sk_test_REPLACE_ME',
     CLICK_CONTRACTS_WEBHOOK_SECRET: 'cc_hmac_secret_abc123',
     CLICK_CONTRACTS_OUTBOUND_WEBHOOK_URL: 'https://api.clickcontacts.com/webhooks/handoff',
+    CRM_ENCRYPTION_KEY: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+    CRM_ENCRYPTION_REQUIRED: 'true',
   });
   assert.strictEqual(report.capabilities.enrichmentWaterfall.pdl, true);
   assert.strictEqual(report.capabilities.stripeBilling.checkoutReady, false);
   assert.strictEqual(report.capabilities.clickContracts.inboundWebhookReady, true);
   assert.strictEqual(report.capabilities.clickContracts.outboundPushReady, true);
+  assert.strictEqual(report.capabilities.security.crmEncryptionReady, true);
+  assert.strictEqual(report.capabilities.security.crmEncryptionRequired, true);
   assert.strictEqual(JSON.stringify(report).includes('pdl_live_123456'), false, 'Readiness report must never leak raw secrets');
+  assert.strictEqual(JSON.stringify(report).includes('0123456789abcdef'), false, 'Readiness report must never leak CRM_ENCRYPTION_KEY');
   console.log('PASS: env_config placeholder checks, domain allowlist & zero-secret readiness report');
 
   // 2. Stripe Checkout auto-mode (recurring vs one-time), webhook lifecycle & portal
@@ -337,10 +342,62 @@ async function run() {
     assert.strictEqual(fallbackRes.fallbackFrom, 'batchdata');
     assert.strictEqual(fallbackRes.phone, '6125550199');
     assert.strictEqual(fetchTargets.length, 2);
+
+    // DNC / TCPA litigator propagation from BatchData must surface dnc + litigator and return no phone
+    global.fetch = async () => ({
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          results: {
+            data: [{
+              persons: [{
+                firstName: 'Robert',
+                lastName: 'Miller',
+                litigator: true,
+                phones: [{ number: '6125550199', dncFlag: true, tcpaFlag: true }],
+                emails: [{ address: 'robert@miller.example' }],
+              }],
+            }],
+          },
+        };
+      },
+    });
+    const litigatorRes = await enrichWithSkipTrace(
+      { firstName: 'Robert', lastName: 'Miller', propertyAddress: '100 Lake St', city: 'Wayzata', state: 'MN', zip: '55391' },
+      { batchDataKey: 'bd_live_key_1234' }
+    );
+    assert.strictEqual(litigatorRes.matched, false);
+    assert.strictEqual(litigatorRes.dnc, true);
+    assert.strictEqual(litigatorRes.litigator, true);
+    assert.strictEqual(litigatorRes.reason, 'tcpa_litigator');
+
+    // All-phones-DNC from RealEstateAPI must surface dnc: true and never return DNC phone
+    global.fetch = async () => ({
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          data: {
+            owner: { firstName: 'Robert', lastName: 'Miller' },
+            phones: [{ number: '6125550188', dnc: true }],
+            emails: [],
+          },
+        };
+      },
+    });
+    const dncOnlyRes = await enrichWithSkipTrace(
+      { firstName: 'Robert', lastName: 'Miller', propertyAddress: '100 Lake St', city: 'Wayzata', state: 'MN', zip: '55391' },
+      { realEstateApiKey: 're_live_key_5678' }
+    );
+    assert.strictEqual(dncOnlyRes.matched, false);
+    assert.strictEqual(dncOnlyRes.dnc, true);
+    assert.strictEqual(dncOnlyRes.litigator, false);
+    assert.strictEqual(dncOnlyRes.reason, 'federal_dnc');
   } finally {
     global.fetch = origFetch;
   }
-  console.log('PASS: Enrichment placeholder safety & BatchData -> RealEstateAPI skip-trace fallback');
+  console.log('PASS: Enrichment placeholder safety, DNC/TCPA litigator propagation & BatchData -> RealEstateAPI fallback');
 
   // 6. Custom domain digest branding + Portable HTTP app routes & CORS
   const ccBrand = resolveDigestBrand([], { app: 'click_contacts' }, {

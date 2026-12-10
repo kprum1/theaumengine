@@ -223,6 +223,46 @@ async function enrichLead({ repo, env = process.env, caller, data }) {
     includePropertyDetails: wantPropertyDetails,
     forcePropertyDetails: Boolean(force && isOperator && wantPropertyDetails),
   });
+  const dncHit = (result.providers || []).find(p => p && (p.litigator === true || p.dnc === true));
+  if (dncHit) {
+    const dncReason = dncHit.litigator ? 'tcpa_litigator' : 'federal_dnc';
+    if (typeof repo.addSuppressionEntry === 'function') {
+      await repo.addSuppressionEntry({
+        callerUid: caller.uid,
+        callerEmail: caller.email,
+        data: {
+          masterLeadId,
+          phone: result.fields?.phone || leadData.phone || null,
+          email: result.fields?.email || leadData.email || null,
+          reason: dncReason,
+        },
+      }).catch(() => {});
+    }
+    await repo.patchMasterLead(masterLeadId, {
+      doNotContact: true,
+      suppressed: true,
+      suppressionReason: dncReason,
+      updatedAt: new Date().toISOString(),
+    });
+    return {
+      ok: true,
+      updated: false,
+      dncFlagged: true,
+      dncReason,
+      skipped: dncReason,
+      fields: result.fields || {},
+      providers: (result.providers || []).map(p => ({
+        provider: p.provider,
+        matched: Boolean(p.matched),
+        skipped: p.skipped || null,
+        status: p.status || null,
+        reason: p.reason || p.rejected || null,
+        ...(p.dnc ? { dnc: true } : {}),
+        ...(p.litigator ? { litigator: true } : {}),
+      })),
+    };
+  }
+
   if (result.updated && result.patch) {
     await repo.patchMasterLead(masterLeadId, result.patch);
     await repo.logAudit('lead_enriched', {
@@ -245,6 +285,8 @@ async function enrichLead({ repo, env = process.env, caller, data }) {
       skipped: p.skipped || null,
       status: p.status || null,
       reason: p.reason || p.rejected || null,
+      ...(p.dnc ? { dnc: true } : {}),
+      ...(p.litigator ? { litigator: true } : {}),
     })),
   };
 }
@@ -328,6 +370,7 @@ async function exportAds({ repo, env, caller, data }) {
   );
 
   if (upload) {
+    await assertActiveSeat({ repo, caller });
     try {
       const uploadRes = await uploadGoogleAdsConversions({
         handoffs: rows,
@@ -371,6 +414,7 @@ async function exportAds({ repo, env, caller, data }) {
 }
 
 async function pushClickContractsHandoff({ repo, env, caller, data }) {
+  await assertActiveSeat({ repo, caller });
   const { handoff } = data || {};
   if (!handoff || typeof handoff !== 'object') {
     throw _serviceError('invalid-argument', 'handoff payload is required.');

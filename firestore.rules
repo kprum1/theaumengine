@@ -11,7 +11,9 @@ rules_version = '2';
 //     - status: string ('pending' -> 'promoted', client may only transition once)
 //     - promotedUid: string (must equal request.auth.uid on promotion)
 //     - promotedAt: string (ISO timestamp, <= 64 chars)
-//     - activeLeadCap, routingTier, stripeSessionId, amountPaidCents, cohort, app (immutable by client)
+//     - activeLeadCap, routingTier, stripeSessionId, stripeCustomerId,
+//       stripeSubscriptionId, subscriptionStatus, plan, amountPaidCents,
+//       cohort, app (immutable by client)
 //
 // Collection: advisor_pool/{uid}
 //   Document ID: Firebase Auth UID
@@ -20,8 +22,8 @@ rules_version = '2';
 //     - email: string (required, immutable, == auth.token.email.lower())
 //     - activeLeadCap: number (immutable by self; operator-editable 0..10000)
 //     - routingTier, capPolicy, capWarningPct, stripeSessionId, stripeCustomerId,
-//       stripeSubscriptionId, subscriptionStatus, amountPaidCents, app, pilotAdvisor,
-//       cohort: immutable by self
+//       stripeSubscriptionId, subscriptionStatus, plan, amountPaidCents, app,
+//       pilotAdvisor, cohort: immutable by self
 //     - licensedStates: list (<= 60 items)
 //     - serviceStates: list (<= 60 items)
 //     - nicheIds: list (<= 30 items)
@@ -173,7 +175,8 @@ service cloud.firestore {
                'uid', 'email', 'app', 'vertical', 'firmName', 'nicheIds',
                'licensedStates', 'serviceStates', 'geography', 'activeLeadCap',
                'calendarCapacity', 'eligibleForRouting', 'routingTier', 'cohort',
-               'source', 'stripeSessionId', 'amountPaidCents', 'onboardingComplete',
+               'source', 'stripeSessionId', 'stripeCustomerId', 'stripeSubscriptionId',
+               'subscriptionStatus', 'plan', 'amountPaidCents', 'onboardingComplete',
                'pilotAdvisor', 'createdAt', 'promotedAt', 'updatedAt'
              ])
           && data.uid == request.auth.uid
@@ -187,6 +190,12 @@ service cloud.firestore {
           && (!('app' in data) || data.app == pending.get('app', 'click_contacts'))
           && (data.get('stripeSessionId', null) == pending.get('stripeSessionId', null)
               || (data.get('stripeSessionId', null) == null && pending.get('stripeSessionId', '') == ''))
+          && (data.get('stripeCustomerId', null) == pending.get('stripeCustomerId', null)
+              || (data.get('stripeCustomerId', null) == null && pending.get('stripeCustomerId', '') == ''))
+          && (data.get('stripeSubscriptionId', null) == pending.get('stripeSubscriptionId', null)
+              || (data.get('stripeSubscriptionId', null) == null && pending.get('stripeSubscriptionId', '') == ''))
+          && data.get('subscriptionStatus', 'paid') == pending.get('subscriptionStatus', 'paid')
+          && data.get('plan', 'solo') == pending.get('plan', 'solo')
           && (data.get('amountPaidCents', 50000) == pending.get('amountPaidCents', 50000)
               || (pending.get('amountPaidCents', 0) == 0 && data.get('amountPaidCents', 50000) == 50000))
           // Type & resource exhaustion limits
@@ -194,6 +203,10 @@ service cloud.firestore {
           && isValidOptionalString(data, 'geography', 200)
           && isValidOptionalString(data, 'vertical', 64)
           && isValidOptionalString(data, 'source', 100)
+          && isValidNullableString(data, 'stripeCustomerId', 128)
+          && isValidNullableString(data, 'stripeSubscriptionId', 128)
+          && isValidOptionalString(data, 'subscriptionStatus', 64)
+          && isValidOptionalString(data, 'plan', 64)
           && (!('nicheIds' in data) || isValidList(data.nicheIds, 30))
           && (!('licensedStates' in data) || isValidList(data.licensedStates, 60))
           && (!('serviceStates' in data) || isValidList(data.serviceStates, 60))
