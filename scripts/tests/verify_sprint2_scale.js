@@ -185,6 +185,7 @@ async function testSearchAndPostgresParity() {
   const leadsFixture = [
     { id: 'L1', firstName: 'Maya', lastName: 'Lindqvist', city: 'Wayzata', state: 'MN', phone: '6125550148', email: 'maya@example.com', vertical: 'real_estate', homeValue: 2150000 },
     { id: 'L2', firstName: 'Other', lastName: 'Unassigned', city: 'Wayzata', state: 'MN', phone: '6125559999', vertical: 'real_estate', homeValue: 1800000 },
+    { id: 'demo_lead_66', firstName: 'Nadia', lastName: 'Hayes', company: 'Hayes Advisory Demo Holdings', city: 'Wayzata', state: 'MN', phone: '6125559999', vertical: 'real_estate', homeValue: 0 },
   ];
   const mockFsDb = {
     collection: (col) => {
@@ -237,8 +238,16 @@ async function testSearchAndPostgresParity() {
     query: '5559999',
     vertical: 'real_estate',
   });
-  assert.deepStrictEqual(opSearch.leads.map(l => l.id), ['L2'], 'Digit-normalized search must find L2 across phones');
+  assert.deepStrictEqual(opSearch.leads.map(l => l.id), ['L2'], 'Digit-normalized search must find L2 across phones and exclude synthetic demo_lead_*');
   assert.strictEqual(opSearch.scope, 'operator');
+
+  const opPool = await fsRepo.getLeadsForCaller({
+    callerUid: 'op_1',
+    callerEmail: 'kprum1@gmail.com',
+    advisorMode: true,
+    vertical: 'real_estate',
+  });
+  assert.ok(!opPool.leads.some(l => l.id === 'demo_lead_66'), 'Operator real_estate pool must exclude demo_lead_* / Advisory Demo Holdings');
 
   // 2. Postgres repository parity & SQL parameterization
   const sqlLog = [];

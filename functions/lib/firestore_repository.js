@@ -88,6 +88,22 @@ function createFirestoreRepository(db, { operatorAllowlist = DEFAULT_OPERATOR_AL
     }
   }
 
+  function isExcludedRealEstateFixture(doc = {}) {
+    const idStr = String(doc.id || doc.masterLeadId || doc.assignmentId || '');
+    const companyStr = String(doc.company || doc.firmName || '');
+    if (idStr.startsWith('demo_lead_')) return true;
+    if (/advisory\s+demo\s+holdings/i.test(companyStr)) return true;
+    return false;
+  }
+
+  function hasRealEstatePropertySignal(doc = {}) {
+    return (
+      Number(doc.homeValue || doc.avmValue || doc.salePrice || 0) > 0 ||
+      Boolean(String(doc.propertyAddress || '').trim()) ||
+      Boolean(String(doc.propertyPid || '').trim())
+    );
+  }
+
   async function getLeadsForCaller({ callerUid, callerEmail, ids, advisorMode, vertical }) {
     const isOperator = isOperatorEmail(callerEmail);
     const requestedVertical = typeof vertical === 'string' ? vertical.trim().toLowerCase() : '';
@@ -100,7 +116,16 @@ function createFirestoreRepository(db, { operatorAllowlist = DEFAULT_OPERATOR_AL
         .limit(1000)
         .get();
 
-      if (isOperator && assignSnap.size < 10) {
+      const matchingAssignDocs = requestedVertical === 'real_estate'
+        ? assignSnap.docs.filter(d => {
+            const a = d.data() || {};
+            if (isExcludedRealEstateFixture({ id: d.id, ...a })) return false;
+            const av = String(a.vertical || '').toLowerCase();
+            return av === 'real_estate' || hasRealEstatePropertySignal(a);
+          })
+        : assignSnap.docs;
+
+      if (isOperator && matchingAssignDocs.length < 10) {
         let rawDocs = [];
         if (requestedVertical === 'real_estate') {
           const [phoneSnap, emailSnap, baseSnap] = await Promise.all([
@@ -111,14 +136,20 @@ function createFirestoreRepository(db, { operatorAllowlist = DEFAULT_OPERATOR_AL
           const byId = new Map();
           for (const snap of [phoneSnap, emailSnap, baseSnap]) {
             for (const d of snap.docs) {
-              if (!byId.has(d.id)) byId.set(d.id, { id: d.id, ...d.data() });
+              const docObj = { id: d.id, ...d.data() };
+              if (isExcludedRealEstateFixture(docObj)) continue;
+              if (!hasRealEstatePropertySignal(docObj)) continue;
+              if (!byId.has(d.id)) byId.set(d.id, docObj);
             }
           }
           rawDocs = [...byId.values()]
             .sort((a, b) => {
-              const rankA = (a.email && a.phone ? 4 : (a.email || a.phone ? 2 : 0)) + (a.enrichmentStatus === 'enriched' ? 1 : 0);
-              const rankB = (b.email && b.phone ? 4 : (b.email || b.phone ? 2 : 0)) + (b.enrichmentStatus === 'enriched' ? 1 : 0);
-              if (rankB !== rankA) return rankB - rankA;
+              const phoneA = a.phone ? 1 : 0;
+              const phoneB = b.phone ? 1 : 0;
+              if (phoneB !== phoneA) return phoneB - phoneA;
+              const specsA = (Number(a.sqft || 0) > 0 ? 2 : 0) + (a.email ? 1 : 0);
+              const specsB = (Number(b.sqft || 0) > 0 ? 2 : 0) + (b.email ? 1 : 0);
+              if (specsB !== specsA) return specsB - specsA;
               return Number(b.homeValue || 0) - Number(a.homeValue || 0);
             })
             .slice(0, 1000);
@@ -214,6 +245,7 @@ function createFirestoreRepository(db, { operatorAllowlist = DEFAULT_OPERATOR_AL
 
     const matchesVertical = (lead) => {
       if (!requestedVertical || requestedVertical === 'all') return true;
+      if (requestedVertical === 'real_estate' && isExcludedRealEstateFixture(lead)) return false;
       const v = String(lead.vertical || '').toLowerCase();
       const vs = Array.isArray(lead.verticals) ? lead.verticals.map(x => String(x || '').toLowerCase()) : [];
       if (v === requestedVertical || vs.includes(requestedVertical)) return true;
