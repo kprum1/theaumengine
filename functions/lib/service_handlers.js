@@ -32,6 +32,15 @@ const {
   enforceRateLimit,
   assertActiveSeat,
 } = require('./rate_limiter');
+const {
+  DEFAULT_RIPPLE_RADIUS_MILES,
+  DEFAULT_MARKET_RATE_BPS,
+  hasValidCoordPair,
+  buildSuppressionLookup,
+  isLeadSuppressedOrDnc,
+  evaluateEquityAndRefiWindow,
+  rankRippleRadarNeighbors,
+} = require('./real_estate_intel');
 
 function _getStripeClient(env = process.env, injected = null) {
   if (injected) return injected;
@@ -686,6 +695,140 @@ async function listSuppressed({ repo, caller, data = {} }) {
   return { ok: true, suppressions: items, count: items.length };
 }
 
+async function clearSuppression({ repo, caller, data = {} }) {
+  const { suppressionId, id, masterLeadId, prospectId, assignmentId, phone, email } = data || {};
+  if (!suppressionId && !id && !masterLeadId && !prospectId && !assignmentId && !phone && !email) {
+    throw _serviceError('invalid-argument', 'Provide at least a prospectId, masterLeadId, assignmentId, suppressionId, phone, or email to clear suppression.');
+  }
+  if (masterLeadId && typeof masterLeadId === 'string') {
+    await repo.verifyCallerLeadAccess(caller.uid, caller.email, masterLeadId);
+  }
+  const cleared = await repo.removeSuppressionEntry({
+    uid: caller.uid,
+    callerEmail: caller.email,
+    suppressionId: suppressionId || id || null,
+    prospectId,
+    masterLeadId,
+    assignmentId,
+    phone,
+    email,
+  });
+  return { ok: true, ...cleared };
+}
+
+// ── Real Estate Intelligence: Ripple Radar & Equity / Refi Scanner ─────────
+async function _loadCallerRealEstateIntelScope({ repo, caller }) {
+  const [callerData, suppressions] = await Promise.all([
+    repo.getLeadsForCaller({
+      callerUid: caller.uid,
+      callerEmail: caller.email,
+      advisorMode: true,
+      vertical: 'real_estate',
+    }),
+    typeof repo.listSuppressionEntries === 'function'
+      ? repo.listSuppressionEntries({ callerUid: caller.uid, limit: 500 }).catch(() => [])
+      : Promise.resolve([]),
+  ]);
+  const leads = Array.isArray(callerData?.leads) ? callerData.leads : [];
+  const assignments = Array.isArray(callerData?.assignments) ? callerData.assignments : [];
+  const assignmentsByLeadId = new Map();
+  for (const a of assignments) {
+    if (a?.masterLeadId && !assignmentsByLeadId.has(a.masterLeadId)) {
+      assignmentsByLeadId.set(a.masterLeadId, a);
+    }
+  }
+  return {
+    leads,
+    assignmentsByLeadId,
+    suppressionLookup: buildSuppressionLookup(suppressions),
+  };
+}
+
+async function runRippleRadar({ repo, caller, data = {} }) {
+  await assertActiveSeat({ repo, caller });
+  const {
+    anchorLat,
+    anchorLng,
+    anchorContactId = null,
+    masterLeadId = null,
+    radiusMiles = DEFAULT_RIPPLE_RADIUS_MILES,
+    maxResults = 50,
+    marketRateBps,
+  } = data || {};
+  if (!hasValidCoordPair(anchorLat, anchorLng)) {
+    throw _serviceError('invalid-argument', 'Valid anchorLat and anchorLng are required for Ripple Radar.');
+  }
+  const safeRadius = Math.max(0.1, Math.min(5.0, Number(radiusMiles) || DEFAULT_RIPPLE_RADIUS_MILES));
+  const safeMax = Math.max(1, Math.min(100, Number(maxResults) || 50));
+  const { leads, assignmentsByLeadId, suppressionLookup } = await _loadCallerRealEstateIntelScope({ repo, caller });
+  const radar = rankRippleRadarNeighbors({
+    anchorLat,
+    anchorLng,
+    anchorContactId: anchorContactId || masterLeadId || null,
+    candidates: leads,
+    assignmentsByLeadId,
+    suppressionLookup,
+    radiusMiles: safeRadius,
+    maxResults: safeMax,
+    intelOptions: marketRateBps ? { marketRateBps: Number(marketRateBps) } : {},
+  });
+  return {
+    ok: true,
+    verticalMode: 'REAL_ESTATE_ONLY',
+    totalScanned: leads.length,
+    ...radar,
+  };
+}
+
+async function scanEquityAndRefiOpportunities({ repo, caller, data = {} }) {
+  await assertActiveSeat({ repo, caller });
+  const marketRateBps = Number(data?.marketRateBps ?? DEFAULT_MARKET_RATE_BPS) || DEFAULT_MARKET_RATE_BPS;
+  const minRefiSpreadBps = Number(data?.minRefiSpreadBps ?? 50);
+  const minEquityPct = Number(data?.minEquityPct ?? 35);
+  const minMoveUpTenureYears = Number(data?.minMoveUpTenureYears ?? 5);
+  const safeLimit = Math.max(1, Math.min(500, Number(data?.limit) || 200));
+
+  const { leads, assignmentsByLeadId, suppressionLookup } = await _loadCallerRealEstateIntelScope({ repo, caller });
+  const flagged = [];
+  let scannedCount = 0;
+
+  for (const d of leads) {
+    if (!d) continue;
+    const assign = assignmentsByLeadId.get(d.id) || null;
+    if (isLeadSuppressedOrDnc(d, assign, suppressionLookup)) continue;
+    scannedCount++;
+    const evalRes = evaluateEquityAndRefiWindow(d, {
+      marketRateBps,
+      minRefiSpreadBps,
+      minEquityPct,
+      minMoveUpTenureYears,
+    });
+    if (evalRes.moveUpSellerFlag || evalRes.refiWindowOpen) {
+      const addr = (d.propertyAddress && typeof d.propertyAddress === 'object')
+        ? (d.propertyAddress.formatted || d.propertyAddress.street || '')
+        : (d.propertyAddress || d.address || '');
+      flagged.push({
+        ...evalRes,
+        id: d.id || null,
+        fullName: d.fullName || d.name || [d.firstName, d.lastName].filter(Boolean).join(' ').trim() || 'Homeowner',
+        propertyAddress: addr,
+        city: (d.propertyAddress && typeof d.propertyAddress === 'object' ? d.propertyAddress.city : d.city) || '',
+        state: (d.propertyAddress && typeof d.propertyAddress === 'object' ? d.propertyAddress.state : d.state) || '',
+      });
+    }
+  }
+
+  flagged.sort((a, b) => (b.score - a.score) || ((b.estimatedEquity || 0) - (a.estimatedEquity || 0)));
+  const opportunities = flagged.slice(0, safeLimit);
+  return {
+    ok: true,
+    marketRateBps,
+    totalScanned: scannedCount,
+    flaggedCount: opportunities.length,
+    opportunities,
+  };
+}
+
 module.exports = {
   inferVerticalMeta,
   saveCrmConfig,
@@ -714,4 +857,7 @@ module.exports = {
   createOutcome,
   suppressContact,
   listSuppressed,
+  clearSuppression,
+  runRippleRadar,
+  scanEquityAndRefiOpportunities,
 };

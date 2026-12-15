@@ -331,37 +331,58 @@ function createPostgresRepository(
     }));
   }
 
+  async function _loadSeatProfileSafe(uid) {
+    if (!uid) return null;
+    try {
+      const res = await pgPool.query('SELECT * FROM advisor_pool WHERE uid = $1 LIMIT 1', [uid]);
+      const row = res?.rows?.[0];
+      if (!row) return null;
+      return {
+        firmName: row.firm_name || row.firmName || '',
+        displayName: row.name || row.display_name || row.displayName || '',
+        serviceStates: Array.isArray(row.service_states) ? row.service_states : (Array.isArray(row.serviceStates) ? row.serviceStates : []),
+        licensedStates: Array.isArray(row.licensed_states) ? row.licensed_states : (Array.isArray(row.licensedStates) ? row.licensedStates : []),
+        activeLeadCap: Number(row.active_lead_cap ?? row.activeLeadCap) || 25,
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
   async function getLeadsForCaller({ callerUid, callerEmail, ids, advisorMode, vertical }) {
     const isOperator = isOperatorEmail(callerEmail);
     const requestedVertical = typeof vertical === 'string' ? vertical.trim().toLowerCase() : '';
 
     if (advisorMode || !Array.isArray(ids) || ids.length === 0) {
-      const assignRes = await pgPool.query(
-        `SELECT la.*, ml.id AS ml_exists,
-                ml.first_name, ml.last_name, ml.full_name, ml.email, ml.phone,
-                ml.title, ml.company, ml.city, ml.state, ml.zip,
-                ml.property_address, ml.property_pid, ml.co_owner, ml.home_value,
-                ml.estimated_aum, ml.lat, ml.lng, ml.coords_approximate,
-                ml.vertical, ml.verticals, ml.niche_id, ml.re_niche_id, ml.deal_side,
-                ml.status AS ml_status, ml.enrichment_status, ml.enrichment_sources,
-                ml.ownership_status AS ml_ownership_status, ml.current_owner_uid,
-                ml.fit_score, ml.timing_score, ml.priority_score AS ml_priority_score,
-                ml.sqft, ml.beds, ml.baths, ml.stories, ml.garage_spaces, ml.build_year,
-                ml.lot_sqft, ml.lot_acres, ml.property_type, ml.land_value, ml.building_value,
-                ml.annual_tax, ml.tax_delinquent_year, ml.sale_price, ml.sale_date,
-                ml.sale_deed_type, ml.years_owned, ml.homestead_status, ml.owner_occupied,
-                ml.subdivision, ml.school_district, ml.estimated_equity, ml.equity_percent,
-                ml.open_mortgage_balance, ml.avm_value, ml.property_details_source,
-                ml.property_details_enriched_at,
-                ml.signals, ml.reason_codes, ml.raw_payload, ml.source, ml.updated_at AS ml_updated_at
-         FROM lead_assignments la
-         LEFT JOIN master_leads ml ON ml.id = la.master_lead_id
-         WHERE la.owner_uid = $1
-           AND la.ownership_status IN ('active', 'pending')
-         ORDER BY la.assigned_at DESC
-         LIMIT 1000`,
-        [callerUid]
-      );
+      const [assignRes, seatProfile] = await Promise.all([
+        pgPool.query(
+          `SELECT la.*, ml.id AS ml_exists,
+                  ml.first_name, ml.last_name, ml.full_name, ml.email, ml.phone,
+                  ml.title, ml.company, ml.city, ml.state, ml.zip,
+                  ml.property_address, ml.property_pid, ml.co_owner, ml.home_value,
+                  ml.estimated_aum, ml.lat, ml.lng, ml.coords_approximate,
+                  ml.vertical, ml.verticals, ml.niche_id, ml.re_niche_id, ml.deal_side,
+                  ml.status AS ml_status, ml.enrichment_status, ml.enrichment_sources,
+                  ml.ownership_status AS ml_ownership_status, ml.current_owner_uid,
+                  ml.fit_score, ml.timing_score, ml.priority_score AS ml_priority_score,
+                  ml.sqft, ml.beds, ml.baths, ml.stories, ml.garage_spaces, ml.build_year,
+                  ml.lot_sqft, ml.lot_acres, ml.property_type, ml.land_value, ml.building_value,
+                  ml.annual_tax, ml.tax_delinquent_year, ml.sale_price, ml.sale_date,
+                  ml.sale_deed_type, ml.years_owned, ml.homestead_status, ml.owner_occupied,
+                  ml.subdivision, ml.school_district, ml.estimated_equity, ml.equity_percent,
+                  ml.open_mortgage_balance, ml.avm_value, ml.property_details_source,
+                  ml.property_details_enriched_at,
+                  ml.signals, ml.reason_codes, ml.raw_payload, ml.source, ml.updated_at AS ml_updated_at
+           FROM lead_assignments la
+           LEFT JOIN master_leads ml ON ml.id = la.master_lead_id
+           WHERE la.owner_uid = $1
+             AND la.ownership_status IN ('active', 'pending')
+           ORDER BY la.assigned_at DESC
+           LIMIT 1000`,
+          [callerUid]
+        ),
+        _loadSeatProfileSafe(callerUid),
+      ]);
 
       const assignRows = assignRes.rows || [];
 
@@ -399,11 +420,12 @@ function createPostgresRepository(
           advisorMode: true,
           operatorView: true,
           count: opLeads.length,
+          seatProfile,
         };
       }
 
       if (!assignRows.length) {
-        return { leads: [], assignments: [], advisorMode: true, count: 0 };
+        return { leads: [], assignments: [], advisorMode: true, count: 0, seatProfile };
       }
 
       const assignments = assignRows.map(_rowToAssignment);
@@ -429,6 +451,7 @@ function createPostgresRepository(
         assignments,
         advisorMode: true,
         count: assignments.length,
+        seatProfile,
       };
     }
 
@@ -1206,12 +1229,146 @@ function createPostgresRepository(
     if (record.assignmentId) {
       await pgPool.query(
         `UPDATE lead_assignments
-         SET status = 'Do Not Contact', advisor_status = 'Do Not Contact', outcome = 'do_not_contact', updated_at = $3
+         SET status = 'Do Not Contact',
+             advisor_status = 'Do Not Contact',
+             outcome = 'do_not_contact',
+             extra = COALESCE(extra, '{}'::jsonb) || '{"doNotContact":true}'::jsonb,
+             updated_at = $3
          WHERE id = $1 AND ($4::boolean OR owner_uid = $2)`,
         [record.assignmentId, callerUid, now, isOperatorEmail(callerEmail)]
       ).catch(() => {});
     }
     return record;
+  }
+
+  async function removeSuppressionEntry(args = {}) {
+    const src = (args && typeof args.data === 'object' && args.data !== null) ? { ...args, ...args.data } : (args || {});
+    const ownerUid = String(src.uid || src.callerUid || '').trim();
+    const callerEmail = String(src.callerEmail || '').trim().toLowerCase();
+    const isOperator = isOperatorEmail(callerEmail);
+    const now = new Date().toISOString();
+
+    const cleanId = typeof (src.suppressionId || src.id) === 'string' ? String(src.suppressionId || src.id).trim() : '';
+    const cleanProspectId = typeof src.prospectId === 'string' && src.prospectId.trim() ? src.prospectId.trim() : null;
+    const cleanMasterLeadId = typeof src.masterLeadId === 'string' && src.masterLeadId.trim() ? src.masterLeadId.trim() : null;
+    const cleanAssignmentId = typeof src.assignmentId === 'string' && src.assignmentId.trim() ? src.assignmentId.trim() : null;
+    const cleanPhone = typeof src.phone === 'string' ? src.phone.replace(/\D/g, '').slice(0, 20) : '';
+    const cleanEmail = typeof src.email === 'string' ? src.email.trim().toLowerCase().slice(0, 200) : '';
+
+    const params = [isOperator, ownerUid];
+    const matchClauses = [];
+    if (cleanId) {
+      params.push(cleanId);
+      matchClauses.push(`id = $${params.length}`);
+    }
+    if (cleanProspectId) {
+      params.push(cleanProspectId);
+      matchClauses.push(`(prospect_id = $${params.length} OR master_lead_id = $${params.length})`);
+    }
+    if (cleanMasterLeadId) {
+      params.push(cleanMasterLeadId);
+      matchClauses.push(`(master_lead_id = $${params.length} OR prospect_id = $${params.length})`);
+    }
+    if (cleanAssignmentId) {
+      params.push(cleanAssignmentId);
+      matchClauses.push(`assignment_id = $${params.length}`);
+    }
+    if (cleanPhone) {
+      params.push(cleanPhone);
+      matchClauses.push(`REGEXP_REPLACE(COALESCE(phone, ''), '[^0-9]', '', 'g') = $${params.length}`);
+    }
+    if (cleanEmail) {
+      params.push(cleanEmail);
+      matchClauses.push(`LOWER(COALESCE(email, '')) = $${params.length}`);
+    }
+
+    if (!matchClauses.length) {
+      return { ok: true, removedCount: 0, removedIds: [], assignmentUpdated: false, masterLeadUpdated: false };
+    }
+
+    const delRes = await pgPool.query(
+      `DELETE FROM suppression_registry
+       WHERE ($1::boolean OR owner_uid = $2)
+         AND (${matchClauses.join(' OR ')})
+       RETURNING id, assignment_id, master_lead_id`,
+      params
+    );
+
+    const deletedRows = delRes.rows || [];
+    const removedIds = deletedRows.map(r => r.id).filter(Boolean);
+    const assignmentIdsToReset = new Set(cleanAssignmentId ? [cleanAssignmentId] : []);
+    const masterLeadIdsToClear = new Set(cleanMasterLeadId ? [cleanMasterLeadId] : []);
+
+    for (const r of deletedRows) {
+      if (r.assignment_id) assignmentIdsToReset.add(r.assignment_id);
+      if (r.master_lead_id) masterLeadIdsToClear.add(r.master_lead_id);
+    }
+
+    let assignmentUpdated = false;
+    for (const aId of assignmentIdsToReset) {
+      const updRes = await pgPool.query(
+        `UPDATE lead_assignments
+         SET status = 'New',
+             advisor_status = 'New',
+             outcome = NULL,
+             extra = COALESCE(extra, '{}'::jsonb) || '{"doNotContact":false}'::jsonb,
+             updated_at = $3
+         WHERE id = $1 AND ($4::boolean OR owner_uid = $2)
+         RETURNING id, master_lead_id`,
+        [aId, ownerUid, now, isOperator]
+      ).catch(() => ({ rows: [], rowCount: 0 }));
+      if ((updRes.rowCount || (updRes.rows || []).length) > 0) {
+        assignmentUpdated = true;
+        if (updRes.rows?.[0]?.master_lead_id) {
+          masterLeadIdsToClear.add(updRes.rows[0].master_lead_id);
+        }
+      }
+    }
+
+    let masterLeadUpdated = false;
+    for (const mlId of masterLeadIdsToClear) {
+      let canClearMaster = isOperator;
+      if (!canClearMaster && ownerUid) {
+        const ownRes = await pgPool.query(
+          `SELECT 1 FROM lead_assignments WHERE owner_uid = $1 AND master_lead_id = $2 LIMIT 1`,
+          [ownerUid, mlId]
+        ).catch(() => ({ rows: [] }));
+        canClearMaster = Boolean((ownRes.rows || []).length > 0);
+      }
+      if (canClearMaster) {
+        const mlRes = await pgPool.query(
+          `UPDATE master_leads
+           SET raw_payload = COALESCE(raw_payload, '{}'::jsonb) || '{"doNotContact":false,"suppressed":false,"suppressionReason":null}'::jsonb,
+               updated_at = $2
+           WHERE id = $1`,
+          [mlId, now]
+        ).catch(() => ({ rowCount: 0 }));
+        if ((mlRes.rowCount || 0) > 0) masterLeadUpdated = true;
+      }
+    }
+
+    await logAudit('suppression_cleared', {
+      type: 'suppression_cleared',
+      ownerUid,
+      callerEmail,
+      prospectId: cleanProspectId,
+      masterLeadId: cleanMasterLeadId,
+      assignmentId: cleanAssignmentId,
+      removedCount: removedIds.length,
+      removedIds,
+      assignmentUpdated,
+      masterLeadUpdated,
+      agentId: 'clearSuppressedContact_v1',
+      timestamp: now,
+    }).catch(() => {});
+
+    return {
+      ok: true,
+      removedCount: removedIds.length,
+      removedIds,
+      assignmentUpdated,
+      masterLeadUpdated,
+    };
   }
 
   async function listSuppressionEntries({ callerUid, limit = 200 }) {
@@ -1263,6 +1420,7 @@ function createPostgresRepository(
     createOutreachOutcome,
     consumeRateLimit,
     addSuppressionEntry,
+    removeSuppressionEntry,
     listSuppressionEntries,
     loadRoutingPoolForStates,
   };

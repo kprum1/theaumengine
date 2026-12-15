@@ -1,5 +1,10 @@
 'use strict';
 
+const net = require('net');
+const dns = require('dns').promises;
+
+const NATIVE_FETCH = typeof globalThis.fetch === 'function' ? globalThis.fetch : null;
+
 const SCHEMA_VERSION       = 'clickcontacts.lead.v1';
 const HUBSPOT_CONTACTS_URL = 'https://api.hubapi.com/crm/v3/objects/contacts';
 const FUB_EVENTS_URL       = 'https://api.followupboss.com/v1/events';
@@ -19,9 +24,124 @@ function maskSecret(val) {
   return '••••••' + s.slice(-4);
 }
 
+function _parseIpv4ToInt(ip) {
+  const parts = String(ip || '').split('.');
+  if (parts.length !== 4) return null;
+  let num = 0;
+  for (const part of parts) {
+    if (!/^\d+$/.test(part)) return null;
+    if (part.length > 1 && part.startsWith('0')) return null;
+    const n = Number(part);
+    if (n < 0 || n > 255) return null;
+    num = ((num << 8) | n) >>> 0;
+  }
+  return num;
+}
+
+function _isBlockedIpv4(ip) {
+  const num = _parseIpv4ToInt(ip);
+  if (num === null) return true;
+  const inCidr = (baseStr, maskBits) => {
+    const base = _parseIpv4ToInt(baseStr);
+    const mask = maskBits === 0 ? 0 : ((0xFFFFFFFF << (32 - maskBits)) >>> 0);
+    return (num & mask) === (base & mask);
+  };
+  return (
+    inCidr('0.0.0.0', 8) ||        // Current network (0.0.0.0/8)
+    inCidr('10.0.0.0', 8) ||       // RFC1918 private
+    inCidr('100.64.0.0', 10) ||    // CGNAT / shared address space
+    inCidr('127.0.0.0', 8) ||      // Loopback
+    inCidr('169.254.0.0', 16) ||   // Link-local / Cloud IMDS
+    inCidr('172.16.0.0', 12) ||    // RFC1918 private
+    inCidr('192.0.0.0', 24) ||     // IETF protocol assignments
+    inCidr('192.0.2.0', 24) ||     // TEST-NET-1
+    inCidr('192.88.99.0', 24) ||   // 6to4 relay anycast
+    inCidr('192.168.0.0', 16) ||   // RFC1918 private
+    inCidr('198.18.0.0', 15) ||    // Benchmarking
+    inCidr('198.51.100.0', 24) ||  // TEST-NET-2
+    inCidr('203.0.113.0', 24) ||   // TEST-NET-3
+    inCidr('224.0.0.0', 4)         // Multicast & reserved (>= 224.0.0.0)
+  );
+}
+
+function _expandIpv6Hextets(rawIp) {
+  const clean = String(rawIp || '').split('%')[0].toLowerCase();
+  let working = clean;
+  const lastColon = clean.lastIndexOf(':');
+  if (lastColon >= 0 && clean.slice(lastColon + 1).includes('.')) {
+    const v4 = _parseIpv4ToInt(clean.slice(lastColon + 1));
+    if (v4 === null) return null;
+    const hi = ((v4 >>> 16) & 0xffff).toString(16);
+    const lo = (v4 & 0xffff).toString(16);
+    working = `${clean.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = working.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':').filter(Boolean) : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':').filter(Boolean) : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 && left.length !== 8) return null;
+  if (halves.length === 2 && missing < 1) return null;
+  const full = halves.length === 2
+    ? [...left, ...Array(missing).fill('0'), ...right]
+    : left;
+  if (full.length !== 8) return null;
+  const out = [];
+  for (const h of full) {
+    if (!/^[0-9a-f]{1,4}$/.test(h)) return null;
+    out.push(parseInt(h, 16));
+  }
+  return out;
+}
+
+function _isBlockedIpv6(ip) {
+  const h = _expandIpv6Hextets(ip);
+  if (!h) return true;
+  const allZeroPrefix = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0;
+  // Unspecified :: or Loopback ::1
+  if (allZeroPrefix && h[5] === 0 && h[6] === 0 && (h[7] === 0 || h[7] === 1)) return true;
+  // IPv4-mapped IPv6 ::ffff:0:0/96 (blocked unconditionally to prevent dual-stack SSRF bypass)
+  if (allZeroPrefix && h[5] === 0xffff) return true;
+  // IPv4-compatible ::/96 -> inspect embedded IPv4
+  if (allZeroPrefix && h[5] === 0) {
+    const v4 = `${(h[6] >>> 8) & 0xff}.${h[6] & 0xff}.${(h[7] >>> 8) & 0xff}.${h[7] & 0xff}`;
+    return _isBlockedIpv4(v4);
+  }
+  // NAT64 64:ff9b::/96 -> inspect trailing 32 bits
+  if (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) {
+    const v4 = `${(h[6] >>> 8) & 0xff}.${h[6] & 0xff}.${(h[7] >>> 8) & 0xff}.${h[7] & 0xff}`;
+    return _isBlockedIpv4(v4);
+  }
+  // IPv6 ULA fc00::/7 (includes AWS EC2 IPv6 IMDS fd00:ec2::254)
+  if ((h[0] & 0xfe00) === 0xfc00) return true;
+  // Link-local fe80::/10
+  if ((h[0] & 0xffc0) === 0xfe80) return true;
+  // Multicast ff00::/8
+  if ((h[0] & 0xff00) === 0xff00) return true;
+  // Teredo 2001:0000::/32 or 6to4 2002::/16
+  if (h[0] === 0x2001 && h[1] === 0x0000) return true;
+  if (h[0] === 0x2002) {
+    const v4 = `${(h[1] >>> 8) & 0xff}.${h[1] & 0xff}.${(h[2] >>> 8) & 0xff}.${h[2] & 0xff}`;
+    if (_isBlockedIpv4(v4)) return true;
+  }
+  return false;
+}
+
+function isBlockedIp(ip) {
+  const bare = String(ip || '').replace(/^\[|\]$/g, '').split('%')[0].trim();
+  const ver = net.isIP(bare);
+  if (ver === 4) return _isBlockedIpv4(bare);
+  if (ver === 6) return _isBlockedIpv6(bare);
+  return true;
+}
+
+function _isMockedFetch(fetchFn) {
+  return Boolean(NATIVE_FETCH && fetchFn && fetchFn !== NATIVE_FETCH);
+}
+
 /**
- * Reject non-HTTPS URLs, credentials in URLs, localhost, and private/link-local
- * IP ranges to prevent SSRF via user-supplied webhook or Salesforce URLs.
+ * Reject non-HTTPS URLs, credentials in URLs, trailing-dot hostnames, localhost,
+ * and private/link-local/IMDS/ULA/CGNAT/mapped-IPv6 ranges to prevent SSRF.
  */
 function assertSafeHttpsUrl(rawUrl, fieldName = 'URL') {
   const raw = cleanStr(rawUrl);
@@ -37,19 +157,55 @@ function assertSafeHttpsUrl(rawUrl, fieldName = 'URL') {
   if (parsed.username || parsed.password) {
     throw new Error(`${fieldName} cannot embed credentials.`);
   }
-  const host = parsed.hostname.toLowerCase();
+  const rawHost = parsed.hostname.toLowerCase();
+  if (!rawHost || rawHost.endsWith('.')) {
+    throw new Error(`${fieldName} host is not allowed.`);
+  }
+  const host = (rawHost.startsWith('[') && rawHost.endsWith(']')) ? rawHost.slice(1, -1) : rawHost;
+  const hostBare = host.split('%')[0];
   if (
-    host === 'localhost' ||
-    host.endsWith('.local') ||
-    host.endsWith('.internal') ||
-    /^(127\.|10\.|192\.168\.|169\.254\.|0\.)/.test(host) ||
-    /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
-    host === '[::1]' ||
-    host === '::1'
+    !hostBare ||
+    hostBare === 'localhost' ||
+    hostBare.endsWith('.localhost') ||
+    hostBare.endsWith('.local') ||
+    hostBare.endsWith('.internal') ||
+    hostBare.endsWith('.localdomain') ||
+    /^(0x[0-9a-f]+|0\d+|\d+)$/i.test(hostBare) ||
+    (net.isIP(hostBare) && isBlockedIp(hostBare))
   ) {
     throw new Error(`${fieldName} host is not allowed.`);
   }
   return parsed.toString().replace(/\/+$/, '');
+}
+
+/**
+ * Validate HTTPS URL syntax and resolve hostname via DNS to ensure all A/AAAA
+ * records point strictly to public routable IP addresses (defeating DNS rebinding).
+ */
+async function assertPublicResolvedHttpsUrl(rawUrl, fieldName = 'URL', { dnsLookup = null } = {}) {
+  const safe = assertSafeHttpsUrl(rawUrl, fieldName);
+  const parsed = new URL(safe);
+  const rawHost = parsed.hostname.toLowerCase();
+  const host = (rawHost.startsWith('[') && rawHost.endsWith(']')) ? rawHost.slice(1, -1) : rawHost;
+  const hostBare = host.split('%')[0];
+  if (net.isIP(hostBare)) {
+    if (isBlockedIp(hostBare)) {
+      throw new Error(`${fieldName} host IP is not allowed.`);
+    }
+    return safe;
+  }
+  const lookupFn = dnsLookup || ((h) => dns.lookup(h, { all: true }));
+  let records;
+  try {
+    records = await lookupFn(hostBare);
+  } catch (_) {
+    throw new Error(`${fieldName} hostname could not be resolved.`);
+  }
+  const list = Array.isArray(records) ? records : [records];
+  if (!list.length || list.some(r => !r?.address || isBlockedIp(r.address))) {
+    throw new Error(`${fieldName} resolves to a blocked or non-public IP address.`);
+  }
+  return safe;
 }
 
 function _buildSummaryLine(lead) {
@@ -147,9 +303,25 @@ function normalizeLeadPayload(lead = {}) {
   };
 }
 
-async function _postJson(url, { headers = {}, body, timeoutMs = 12000 }) {
-  const resp = await fetch(url, {
+async function _postJson(url, {
+  headers = {},
+  body,
+  timeoutMs = 12000,
+  fetchImpl = null,
+  dnsLookup = null,
+  enforcePublicDns = null,
+  fieldName = 'Outbound URL',
+}) {
+  const activeFetch = fetchImpl || globalThis.fetch;
+  const shouldResolveDns = enforcePublicDns === true || Boolean(dnsLookup) || (enforcePublicDns !== false && !_isMockedFetch(activeFetch));
+  if (shouldResolveDns) {
+    await assertPublicResolvedHttpsUrl(url, fieldName, { dnsLookup });
+  } else {
+    assertSafeHttpsUrl(url, fieldName);
+  }
+  const resp = await activeFetch(url, {
     method: 'POST',
+    redirect: 'error',
     headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(timeoutMs),
@@ -205,10 +377,12 @@ async function pushToHubSpot(lead, creds) {
   throw new Error(data?.message || `HubSpot API error (${resp.status})`);
 }
 
-async function pushToSalesforce(lead, creds) {
+async function pushToSalesforce(lead, creds, _callerEmail, opts = {}) {
   const token = cleanStr(creds?.accessToken);
   const base  = assertSafeHttpsUrl(creds?.instanceUrl || '', 'Salesforce Instance URL');
   if (!token) throw new Error('Salesforce access token is not configured.');
+  const fetchImpl = typeof opts === 'function' ? opts : (opts?.fetchImpl || null);
+  const dnsLookup = (opts && typeof opts === 'object') ? (opts.dnsLookup || null) : null;
 
   const desc = [
     lead.niche ? `Segment: ${lead.niche}` : '',
@@ -237,6 +411,9 @@ async function pushToSalesforce(lead, creds) {
   const { resp, data } = await _postJson(`${base}/services/data/v59.0/sobjects/Lead`, {
     headers: { Authorization: `Bearer ${token}` },
     body,
+    fetchImpl,
+    dnsLookup,
+    fieldName: 'Salesforce Instance URL',
   });
 
   if (!resp.ok) {
@@ -450,9 +627,11 @@ async function pushToPipedrive(lead, creds) {
   };
 }
 
-async function pushToWebhook(lead, creds, callerEmail) {
+async function pushToWebhook(lead, creds, callerEmail, opts = {}) {
   const url    = assertSafeHttpsUrl(creds?.webhookUrl || '', 'Webhook URL');
   const secret = cleanStr(creds?.webhookSecret);
+  const fetchImpl = typeof opts === 'function' ? opts : (opts?.fetchImpl || null);
+  const dnsLookup = (opts && typeof opts === 'object') ? (opts.dnsLookup || null) : null;
 
   const { resp } = await _postJson(url, {
     headers: secret ? { 'X-Webhook-Secret': secret } : {},
@@ -463,6 +642,9 @@ async function pushToWebhook(lead, creds, callerEmail) {
       exportedAt: new Date().toISOString(),
       lead,
     },
+    fetchImpl,
+    dnsLookup,
+    fieldName: 'Webhook URL',
   });
 
   if (!resp.ok) {
@@ -532,7 +714,10 @@ function sanitizeCrmDocSummary(docData = {}) {
 module.exports = {
   SCHEMA_VERSION,
   CRM_DISPATCH,
+  isBlockedIp,
   assertSafeHttpsUrl,
+  assertPublicResolvedHttpsUrl,
+  _isMockedFetch,
   normalizeLeadPayload,
   sanitizeCrmDocSummary,
 };

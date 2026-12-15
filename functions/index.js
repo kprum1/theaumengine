@@ -38,6 +38,9 @@ const {
   handleClickContractsWebhook,
   suppressContact,
   listSuppressed,
+  clearSuppression,
+  runRippleRadar,
+  scanEquityAndRefiOpportunities,
 } = require('./lib/service_handlers');
 const { isConfiguredSecret } = require('./lib/env_config');
 const {
@@ -1406,6 +1409,12 @@ exports.enrichLeadOnDemand = onCall({ enforceAppCheck: false }, (req) => _runCal
 exports.suppressContact = onCall({ enforceAppCheck: false }, (req) => _runCallableService(req, suppressContact));
 
 exports.listSuppressedContacts = onCall({ enforceAppCheck: false }, (req) => _runCallableService(req, listSuppressed));
+
+exports.clearSuppressedContact = onCall({ enforceAppCheck: false }, (req) => _runCallableService(req, clearSuppression));
+
+exports.runRippleRadar = onCall({ enforceAppCheck: false }, (req) => _runCallableService(req, runRippleRadar));
+
+exports.scanEquityAndRefiOpportunities = onCall({ enforceAppCheck: false }, (req) => _runCallableService(req, scanEquityAndRefiOpportunities));
 
 // ═══════════════════════════════════════════════════════════════════════════
 // AGENT 13: CRM Integrations (HubSpot, Salesforce, FUB, GHL, kvCORE, Lofty, Pipedrive, Webhook)

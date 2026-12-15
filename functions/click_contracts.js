@@ -1,7 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
-const { assertSafeHttpsUrl } = require('./crm');
+const { assertSafeHttpsUrl, assertPublicResolvedHttpsUrl, _isMockedFetch } = require('./crm');
 const { isConfiguredSecret, isConfiguredUrl } = require('./lib/env_config');
 
 const ALLOWED_STAGES = new Set(['Sent to Click Contracts', 'Under Contract', 'Closed']);
@@ -115,7 +115,9 @@ async function sendClickContractsOutboundHandoff({
   ownerEmail = '',
   webhookUrl = '',
   secret = '',
-  fetchImpl = fetch,
+  fetchImpl = null,
+  dnsLookup = null,
+  enforcePublicDns = null,
 }) {
   if (!isConfiguredUrl(webhookUrl) || !isConfiguredSecret(secret)) {
     return {
@@ -128,7 +130,11 @@ async function sendClickContractsOutboundHandoff({
     };
   }
 
-  const safeUrl = assertSafeHttpsUrl(webhookUrl, 'Click Contracts Outbound Webhook URL');
+  const activeFetch = fetchImpl || globalThis.fetch;
+  const shouldResolveDns = enforcePublicDns === true || Boolean(dnsLookup) || (enforcePublicDns !== false && !_isMockedFetch(activeFetch));
+  const safeUrl = shouldResolveDns
+    ? await assertPublicResolvedHttpsUrl(webhookUrl, 'Click Contracts Outbound Webhook URL', { dnsLookup })
+    : assertSafeHttpsUrl(webhookUrl, 'Click Contracts Outbound Webhook URL');
   const payload = {
     schemaVersion: 'clickcontacts.handoff.v1',
     event: 'deal.handoff.created',
@@ -160,8 +166,9 @@ async function sendClickContractsOutboundHandoff({
   const bodyStr = JSON.stringify(payload);
   const signature = computeClickContractsSignature(bodyStr, secret);
 
-  const resp = await fetchImpl(safeUrl, {
+  const resp = await activeFetch(safeUrl, {
     method: 'POST',
+    redirect: 'error',
     headers: {
       'Content-Type': 'application/json',
       'X-ClickContracts-Signature': signature,

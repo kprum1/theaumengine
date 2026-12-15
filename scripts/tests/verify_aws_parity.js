@@ -96,7 +96,7 @@ async function testPortableBillingAssignmentsWorkspaceRoutes() {
   const sqlCalls = [];
   const state = {
     advisorPool: new Map([
-      ['u_agent', { uid: 'u_agent', email: 'agent@clickcontacts.com', app: 'click_contacts', vertical: 'real_estate', stripe_customer_id: 'cus_pg_1', plan: 'solo', active_lead_cap: 25 }],
+      ['u_agent', { uid: 'u_agent', email: 'agent@clickcontacts.com', firm_name: 'Northstar Luxury', display_name: 'Demo Seat 1', licensed_states: ['MN', 'WI'], service_states: ['MN', 'WI'], app: 'click_contacts', vertical: 'real_estate', stripe_customer_id: 'cus_pg_1', plan: 'solo', active_lead_cap: 25 }],
     ]),
     assignments: new Map(),
     workspaceDocs: new Map(),
@@ -275,6 +275,23 @@ async function testPortableBillingAssignmentsWorkspaceRoutes() {
   assert.strictEqual(health.status, 200);
   assert.strictEqual(JSON.parse(health.body).dbBackend, 'postgres');
 
+  // 1b. POST /v1/leads with advisorMode: true hydrates seatProfile from advisor_pool in Postgres
+  const pgLeadsRes = await app.handleRequest({
+    method: 'POST',
+    path: '/v1/leads',
+    headers: { authorization: 'Bearer agent-tok' },
+    rawBody: JSON.stringify({ advisorMode: true, vertical: 'real_estate' }),
+  });
+  assert.strictEqual(pgLeadsRes.status, 200);
+  const pgLeadsBody = JSON.parse(pgLeadsRes.body);
+  assert.deepStrictEqual(pgLeadsBody.seatProfile, {
+    firmName: 'Northstar Luxury',
+    displayName: 'Demo Seat 1',
+    serviceStates: ['MN', 'WI'],
+    licensedStates: ['MN', 'WI'],
+    activeLeadCap: 25,
+  });
+
   // 2. Public POST /v1/billing/checkout
   const checkoutRes = await app.handleRequest({
     method: 'POST',
@@ -440,9 +457,18 @@ async function testArtifactsAndMigrationScript() {
     '/v1/billing/portal:',
     '/v1/webhooks/stripe:',
     '/v1/webhooks/click-contracts:',
+    '/v1/suppression:',
+    '/v1/suppression/clear:',
+    '/v1/intel/ripple-radar:',
+    '/v1/intel/equity-refi:',
     '/v1/admin/readiness:',
   ]) {
     assert.ok(openapi.includes(route), `openapi.yaml missing route ${route}`);
+  }
+
+  const indexSrc = fs.readFileSync(path.join(ADM_DIR, 'functions/index.js'), 'utf8');
+  for (const callableName of ['clearSuppressedContact', 'runRippleRadar', 'scanEquityAndRefiOpportunities']) {
+    assert.ok(indexSrc.includes(`exports.${callableName} = onCall(`), `functions/index.js missing callable export ${callableName}`);
   }
 
   // Test Firestore -> Postgres migration mapping & SQL generation

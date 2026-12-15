@@ -201,9 +201,12 @@ async function runFourClientDemoSimulation() {
   const leadsByAgent = new Map();
   for (let aIdx = 0; aIdx < AGENTS.length; aIdx++) {
     const ag = AGENTS[aIdx];
+    const baseLat = 44.9742 + aIdx * 2.5;
+    const baseLng = -93.5066 - aIdx * 2.5;
     await db.collection('advisor_pool').doc(ag.uid).set({
       uid: ag.uid,
       email: ag.email,
+      displayName: ag.firmName + ' Lead',
       app: 'click_contacts',
       vertical: 'real_estate',
       firmName: ag.firmName,
@@ -231,6 +234,9 @@ async function runFourClientDemoSimulation() {
         city: ag.city,
         state: ag.state,
         zip: ag.zip,
+        lat: Number((baseLat + i * 0.001).toFixed(6)),
+        lng: Number((baseLng + i * 0.001).toFixed(6)),
+        interestRateBps: i <= 3 ? 725 : 550,
         homeValue: 1100000 + i * 185000,
         vertical: 'real_estate',
         verticals: ['real_estate'],
@@ -353,6 +359,72 @@ async function runFourClientDemoSimulation() {
       assert.strictEqual(leadsBody.leads.length, 10, `${ag.uid} must see exactly 10 assigned leads`);
       assert.strictEqual(leadsBody.assignments.length, 10);
       assert.ok(leadsBody.leads.every(l => l.sqft > 0 && l.buildYear > 1990 && l.estimatedEquity > 0));
+      assert.ok(leadsBody.seatProfile, `POST /v1/leads with advisorMode:true must include seatProfile for ${ag.uid}`);
+      assert.strictEqual(leadsBody.seatProfile.firmName, ag.firmName);
+      assert.strictEqual(leadsBody.seatProfile.displayName, `${ag.firmName} Lead`);
+      assert.deepStrictEqual(leadsBody.seatProfile.licensedStates, [ag.state]);
+      assert.deepStrictEqual(leadsBody.seatProfile.serviceStates, [ag.state]);
+      assert.strictEqual(leadsBody.seatProfile.activeLeadCap, ag.cap);
+
+      // 1a-ii. Real Estate Intel: 0.75-mi Ripple Radar + Equity/Refi Scanner + DNC suppression exclusion & clear
+      const anchorLead = myLeads[0].lead;
+      const neighborTarget = myLeads[1];
+      const rrBefore = await app.handleRequest({
+        method: 'POST',
+        path: '/v1/intel/ripple-radar',
+        headers: authHeaders,
+        rawBody: JSON.stringify({ anchorLat: anchorLead.lat, anchorLng: anchorLead.lng, anchorContactId: anchorLead.id, radiusMiles: 0.75 }),
+      });
+      assert.strictEqual(rrBefore.status, 200);
+      const rrBeforeBody = JSON.parse(rrBefore.body);
+      assert.ok(rrBeforeBody.matches.some(m => m.id === neighborTarget.leadId), 'Nearby 0.75-mi neighbor must match Ripple Radar');
+      assert.ok(!rrBeforeBody.matches.some(m => m.id === anchorLead.id), 'Anchor contact must be excluded from Ripple Radar matches');
+      assert.ok(rrBeforeBody.matches.every(m => m.city === ag.city), 'Ripple Radar must strictly scope to caller leads');
+
+      // Suppress neighbor -> must disappear from Ripple Radar & Equity/Refi -> clear suppression -> reappears!
+      const supNeighbor = await app.handleRequest({
+        method: 'POST',
+        path: '/v1/suppression',
+        headers: authHeaders,
+        rawBody: JSON.stringify({ masterLeadId: neighborTarget.leadId, assignmentId: neighborTarget.assignId, phone: neighborTarget.lead.phone }),
+      });
+      assert.strictEqual(supNeighbor.status, 200);
+
+      const rrSuppressed = await app.handleRequest({
+        method: 'POST',
+        path: '/v1/intel/ripple-radar',
+        headers: authHeaders,
+        rawBody: JSON.stringify({ anchorLat: anchorLead.lat, anchorLng: anchorLead.lng, anchorContactId: anchorLead.id, radiusMiles: 0.75 }),
+      });
+      assert.ok(!JSON.parse(rrSuppressed.body).matches.some(m => m.id === neighborTarget.leadId), 'DNC-suppressed neighbor must be excluded from Ripple Radar');
+
+      const eqDuringDnc = await app.handleRequest({
+        method: 'GET',
+        path: '/v1/intel/equity-refi?marketRateBps=600',
+        headers: authHeaders,
+      });
+      assert.strictEqual(eqDuringDnc.status, 200);
+      const eqDuringBody = JSON.parse(eqDuringDnc.body);
+      assert.strictEqual(eqDuringBody.totalScanned, 9, 'DNC lead must be excluded from Equity/Refi scan');
+      assert.ok(!eqDuringBody.opportunities.some(o => o.contactId === neighborTarget.leadId));
+      assert.ok(eqDuringBody.opportunities.some(o => o.flags.some(f => f.code === 'MOVE_UP_EQUITY')));
+      assert.ok(eqDuringBody.opportunities.some(o => o.flags.some(f => f.code === 'REFI_WINDOW')));
+
+      const clearNeighbor = await app.handleRequest({
+        method: 'POST',
+        path: '/v1/suppression/clear',
+        headers: authHeaders,
+        rawBody: JSON.stringify({ masterLeadId: neighborTarget.leadId, assignmentId: neighborTarget.assignId }),
+      });
+      assert.strictEqual(clearNeighbor.status, 200);
+
+      const rrRestored = await app.handleRequest({
+        method: 'POST',
+        path: '/v1/intel/ripple-radar',
+        headers: authHeaders,
+        rawBody: JSON.stringify({ anchorLat: anchorLead.lat, anchorLng: anchorLead.lng, anchorContactId: anchorLead.id, radiusMiles: 0.75 }),
+      });
+      assert.ok(JSON.parse(rrRestored.body).matches.some(m => m.id === neighborTarget.leadId), 'Cleared neighbor must reappear in Ripple Radar');
 
       // 1b. Cross-tenant isolation: searching for another agent's city returns 0 leads!
       const crossSearch = await app.handleRequest({

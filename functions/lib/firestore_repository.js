@@ -104,17 +104,45 @@ function createFirestoreRepository(db, { operatorAllowlist = DEFAULT_OPERATOR_AL
     );
   }
 
+  function _formatSeatProfile(poolData) {
+    if (!poolData) return null;
+    return {
+      firmName: poolData.firmName || '',
+      displayName: poolData.name || poolData.displayName || '',
+      serviceStates: poolData.serviceStates || [],
+      licensedStates: poolData.licensedStates || [],
+      activeLeadCap: poolData.activeLeadCap || 25,
+    };
+  }
+
+  async function _loadSeatProfileSafe(uid) {
+    if (!uid) return null;
+    try {
+      const docRef = db?.collection?.('advisor_pool')?.doc?.(uid);
+      if (!docRef || typeof docRef.get !== 'function') return null;
+      const snap = await docRef.get().catch(() => null);
+      if (!snap || !snap.exists) return null;
+      const poolData = typeof snap.data === 'function' ? (snap.data() || {}) : {};
+      return _formatSeatProfile(poolData);
+    } catch (_) {
+      return null;
+    }
+  }
+
   async function getLeadsForCaller({ callerUid, callerEmail, ids, advisorMode, vertical }) {
     const isOperator = isOperatorEmail(callerEmail);
     const requestedVertical = typeof vertical === 'string' ? vertical.trim().toLowerCase() : '';
 
     if (advisorMode || !Array.isArray(ids) || ids.length === 0) {
       const uid = callerUid;
-      const assignSnap = await db.collection('lead_assignments')
-        .where('ownerUid', '==', uid)
-        .where('ownershipStatus', 'in', ['active', 'pending'])
-        .limit(1000)
-        .get();
+      const [assignSnap, seatProfile] = await Promise.all([
+        db.collection('lead_assignments')
+          .where('ownerUid', '==', uid)
+          .where('ownershipStatus', 'in', ['active', 'pending'])
+          .limit(1000)
+          .get(),
+        _loadSeatProfileSafe(uid),
+      ]);
 
       const matchingAssignDocs = requestedVertical === 'real_estate'
         ? assignSnap.docs.filter(d => {
@@ -186,11 +214,12 @@ function createFirestoreRepository(db, { operatorAllowlist = DEFAULT_OPERATOR_AL
           advisorMode: true,
           operatorView: true,
           count: opLeads.length,
+          seatProfile,
         };
       }
 
       if (assignSnap.empty) {
-        return { leads: [], assignments: [], advisorMode: true, count: 0 };
+        return { leads: [], assignments: [], advisorMode: true, count: 0, seatProfile };
       }
 
       const assignments = [];
@@ -207,6 +236,7 @@ function createFirestoreRepository(db, { operatorAllowlist = DEFAULT_OPERATOR_AL
         assignments,
         advisorMode: true,
         count: assignSnap.size,
+        seatProfile,
       };
     }
 
@@ -799,12 +829,175 @@ function createFirestoreRepository(db, { operatorAllowlist = DEFAULT_OPERATOR_AL
         await aRef.update({
           status: 'Do Not Contact',
           advisorStatus: 'Do Not Contact',
+          doNotContact: true,
           outcome: 'do_not_contact',
           updatedAt: now,
         }).catch(() => {});
       }
     }
     return { id: ref.id, ...record };
+  }
+
+  async function removeSuppressionEntry(args = {}) {
+    const src = (args && typeof args.data === 'object' && args.data !== null) ? { ...args, ...args.data } : (args || {});
+    const ownerUid = String(src.uid || src.callerUid || '').trim();
+    const callerEmail = String(src.callerEmail || '').trim().toLowerCase();
+    const isOperator = isOperatorEmail(callerEmail);
+    const now = new Date().toISOString();
+
+    const cleanId = typeof (src.suppressionId || src.id) === 'string' ? String(src.suppressionId || src.id).trim() : '';
+    const cleanProspectId = typeof src.prospectId === 'string' && src.prospectId.trim() ? src.prospectId.trim() : null;
+    const cleanMasterLeadId = typeof src.masterLeadId === 'string' && src.masterLeadId.trim() ? src.masterLeadId.trim() : null;
+    const cleanAssignmentId = typeof src.assignmentId === 'string' && src.assignmentId.trim() ? src.assignmentId.trim() : null;
+    const cleanPhone = typeof src.phone === 'string' ? src.phone.replace(/\D/g, '').slice(0, 20) : '';
+    const cleanEmail = typeof src.email === 'string' ? src.email.trim().toLowerCase().slice(0, 200) : '';
+
+    const hasTarget = Boolean(cleanId || cleanProspectId || cleanMasterLeadId || cleanAssignmentId || cleanPhone || cleanEmail);
+    if (!hasTarget) {
+      return { ok: true, removedCount: 0, removedIds: [], assignmentUpdated: false, masterLeadUpdated: false };
+    }
+
+    const candidateDocs = new Map();
+    const supCol = db.collection('suppression_registry');
+
+    if (cleanId) {
+      const snap = await supCol.doc(cleanId).get().catch(() => null);
+      if (snap?.exists) {
+        candidateDocs.set(snap.id, { id: snap.id, data: snap.data() || {}, ref: snap.ref || supCol.doc(snap.id) });
+      }
+    }
+
+    if (!isOperator) {
+      if (ownerUid) {
+        const snap = await supCol.where('ownerUid', '==', ownerUid).limit(500).get().catch(() => ({ docs: [] }));
+        for (const d of (snap.docs || [])) {
+          candidateDocs.set(d.id, { id: d.id, data: d.data() || {}, ref: d.ref || supCol.doc(d.id) });
+        }
+      }
+    } else {
+      const queries = [];
+      if (ownerUid) queries.push(supCol.where('ownerUid', '==', ownerUid).limit(500).get().catch(() => ({ docs: [] })));
+      if (cleanMasterLeadId) queries.push(supCol.where('masterLeadId', '==', cleanMasterLeadId).limit(100).get().catch(() => ({ docs: [] })));
+      if (cleanProspectId) queries.push(supCol.where('prospectId', '==', cleanProspectId).limit(100).get().catch(() => ({ docs: [] })));
+      if (cleanAssignmentId) queries.push(supCol.where('assignmentId', '==', cleanAssignmentId).limit(100).get().catch(() => ({ docs: [] })));
+      if (cleanPhone) queries.push(supCol.where('phone', '==', cleanPhone).limit(100).get().catch(() => ({ docs: [] })));
+      if (cleanEmail) queries.push(supCol.where('email', '==', cleanEmail).limit(100).get().catch(() => ({ docs: [] })));
+      const snaps = await Promise.all(queries);
+      for (const snap of snaps) {
+        for (const d of (snap.docs || [])) {
+          candidateDocs.set(d.id, { id: d.id, data: d.data() || {}, ref: d.ref || supCol.doc(d.id) });
+        }
+      }
+    }
+
+    const matchesEntry = (docId, d = {}) => {
+      if (!isOperator && d.ownerUid !== ownerUid) return false;
+      if (cleanId && docId === cleanId) return true;
+      if (cleanProspectId && (d.prospectId === cleanProspectId || d.masterLeadId === cleanProspectId)) return true;
+      if (cleanMasterLeadId && (d.masterLeadId === cleanMasterLeadId || d.prospectId === cleanMasterLeadId)) return true;
+      if (cleanAssignmentId && d.assignmentId === cleanAssignmentId) return true;
+      if (cleanPhone && d.phone && String(d.phone).replace(/\D/g, '') === cleanPhone) return true;
+      if (cleanEmail && d.email && String(d.email).trim().toLowerCase() === cleanEmail) return true;
+      return false;
+    };
+
+    const removedIds = [];
+    const assignmentIdsToReset = new Set(cleanAssignmentId ? [cleanAssignmentId] : []);
+    const masterLeadIdsToClear = new Set(cleanMasterLeadId ? [cleanMasterLeadId] : []);
+
+    for (const [docId, item] of candidateDocs.entries()) {
+      if (!matchesEntry(docId, item.data)) continue;
+      const delRef = item.ref && typeof item.ref.delete === 'function' ? item.ref : supCol.doc(docId);
+      if (typeof delRef.delete === 'function') {
+        await delRef.delete();
+      }
+      removedIds.push(docId);
+      if (item.data.assignmentId) assignmentIdsToReset.add(item.data.assignmentId);
+      if (item.data.masterLeadId) masterLeadIdsToClear.add(item.data.masterLeadId);
+    }
+
+    const lookupLeadId = cleanMasterLeadId || cleanProspectId;
+    if (assignmentIdsToReset.size === 0 && lookupLeadId && ownerUid) {
+      const byMl = await db.collection('lead_assignments')
+        .where('ownerUid', '==', ownerUid)
+        .where('masterLeadId', '==', lookupLeadId)
+        .limit(5)
+        .get()
+        .catch(() => ({ docs: [] }));
+      for (const d of (byMl.docs || [])) assignmentIdsToReset.add(d.id);
+      if (cleanProspectId) assignmentIdsToReset.add(cleanProspectId);
+    }
+
+    let assignmentUpdated = false;
+    for (const aId of assignmentIdsToReset) {
+      const aRef = db.collection('lead_assignments').doc(aId);
+      const aSnap = await aRef.get().catch(() => null);
+      if (aSnap?.exists) {
+        const aData = aSnap.data() || {};
+        if (isOperator || aData.ownerUid === ownerUid) {
+          await aRef.update({
+            status: 'New',
+            advisorStatus: 'New',
+            doNotContact: false,
+            outcome: null,
+            updatedAt: now,
+          }).catch(() => {});
+          assignmentUpdated = true;
+          if (aData.masterLeadId) masterLeadIdsToClear.add(aData.masterLeadId);
+        }
+      }
+    }
+
+    let masterLeadUpdated = false;
+    for (const mlId of masterLeadIdsToClear) {
+      let canClearMaster = isOperator;
+      if (!canClearMaster && ownerUid) {
+        const ownSnap = await db.collection('lead_assignments')
+          .where('ownerUid', '==', ownerUid)
+          .where('masterLeadId', '==', mlId)
+          .limit(1)
+          .get()
+          .catch(() => ({ empty: true, docs: [] }));
+        canClearMaster = Boolean(ownSnap && !ownSnap.empty && (ownSnap.docs || []).length > 0);
+      }
+      if (canClearMaster) {
+        const mlRef = db.collection('master_leads').doc(mlId);
+        const mlSnap = await mlRef.get().catch(() => null);
+        if (mlSnap?.exists) {
+          await mlRef.update({
+            doNotContact: false,
+            suppressed: false,
+            suppressionReason: null,
+            updatedAt: now,
+          }).catch(() => {});
+          masterLeadUpdated = true;
+        }
+      }
+    }
+
+    await db.collection('routing_logs').add({
+      event: 'suppression_cleared',
+      type: 'suppression_cleared',
+      ownerUid,
+      callerEmail,
+      prospectId: cleanProspectId,
+      masterLeadId: cleanMasterLeadId,
+      assignmentId: cleanAssignmentId,
+      removedCount: removedIds.length,
+      removedIds,
+      assignmentUpdated,
+      masterLeadUpdated,
+      agentId: 'clearSuppressedContact_v1',
+      timestamp: now,
+    }).catch(() => {});
+
+    return {
+      ok: true,
+      removedCount: removedIds.length,
+      removedIds,
+      assignmentUpdated,
+      masterLeadUpdated,
+    };
   }
 
   async function listSuppressionEntries({ callerUid, limit = 200 }) {
@@ -844,6 +1037,7 @@ function createFirestoreRepository(db, { operatorAllowlist = DEFAULT_OPERATOR_AL
     createOutreachOutcome,
     consumeRateLimit,
     addSuppressionEntry,
+    removeSuppressionEntry,
     listSuppressionEntries,
   };
 }

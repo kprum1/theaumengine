@@ -30,6 +30,9 @@ function createMockDb() {
       const prev = col(colName).get(id) || {};
       col(colName).set(id, { ...prev, ...patch });
     },
+    async delete() {
+      col(colName).delete(id);
+    },
   });
   return {
     _store: store,
@@ -73,6 +76,7 @@ async function testRateLimitingAndSeatGate() {
   const db = createMockDb();
   await db.collection('advisor_pool').doc('u_active').set({ uid: 'u_active', email: 'active@brokerage.com', subscriptionStatus: 'active' });
   await db.collection('advisor_pool').doc('u_canceled').set({ uid: 'u_canceled', email: 'canceled@brokerage.com', subscriptionStatus: 'canceled' });
+  await db.collection('master_leads').doc('ml_1').set({ id: 'ml_1', firstName: 'Maya', doNotContact: true, suppressed: true });
   await db.collection('lead_assignments').doc('asgn_1').set({ ownerUid: 'u_active', masterLeadId: 'ml_1', status: 'new' });
 
   const fsRepo = createFirestoreRepository(db);
@@ -170,9 +174,56 @@ async function testRateLimitingAndSeatGate() {
     assert.strictEqual(listRes.status, 200);
     assert.strictEqual(JSON.parse(listRes.body).count, 1);
 
-    // 4. PostgresRepository consumeRateLimit & suppression parity
+    // 3b. Clear DNC Suppression endpoint (POST /v1/suppression/clear) + RBAC guard
+    const badCrossClear = await app.handleRequest({
+      method: 'POST',
+      path: '/v1/suppression/clear',
+      headers: { authorization: 'Bearer active' },
+      rawBody: JSON.stringify({ masterLeadId: 'ml_someone_else' }),
+    });
+    assert.strictEqual(badCrossClear.status, 403, 'Cannot clear suppression on unassigned masterLeadId');
+
+    const emptyClear = await app.handleRequest({
+      method: 'POST',
+      path: '/v1/suppression/clear',
+      headers: { authorization: 'Bearer active' },
+      rawBody: JSON.stringify({}),
+    });
+    assert.strictEqual(emptyClear.status, 400, 'Empty suppression clear payload must return 400');
+
+    const clearRes = await app.handleRequest({
+      method: 'POST',
+      path: '/v1/suppression/clear',
+      headers: { authorization: 'Bearer active' },
+      rawBody: JSON.stringify({ masterLeadId: 'ml_1', assignmentId: 'asgn_1', phone: '(612) 555-0148' }),
+    });
+    assert.strictEqual(clearRes.status, 200);
+    const clearBody = JSON.parse(clearRes.body);
+    assert.strictEqual(clearBody.ok, true);
+    assert.strictEqual(clearBody.removedCount, 1);
+    assert.strictEqual(clearBody.assignmentUpdated, true);
+    assert.strictEqual(clearBody.masterLeadUpdated, true);
+
+    const restoredAssign = db._store.get('lead_assignments').get('asgn_1');
+    assert.strictEqual(restoredAssign.status, 'New');
+    assert.strictEqual(restoredAssign.advisorStatus, 'New');
+    assert.strictEqual(restoredAssign.doNotContact, false);
+    assert.strictEqual(db._store.get('master_leads').get('ml_1').doNotContact, false);
+
+    const routingLogs = [...(db._store.get('routing_logs')?.values() || [])];
+    assert.ok(routingLogs.some(l => l.type === 'suppression_cleared' && l.ownerUid === 'u_active'), 'routing_logs must record suppression_cleared');
+
+    const listAfterClear = await app.handleRequest({
+      method: 'GET',
+      path: '/v1/suppression',
+      headers: { authorization: 'Bearer active' },
+    });
+    assert.strictEqual(JSON.parse(listAfterClear.body).count, 0);
+
+    // 4. PostgresRepository consumeRateLimit & suppression (add + clear) parity
     const counts = new Map();
-    const pgSup = [];
+    let pgSup = [];
+    const pgAuditLogs = [];
     const mockPgPool = {
       async query(sql, params) {
         if (sql.includes('INSERT INTO rate_limit_counters')) {
@@ -184,7 +235,19 @@ async function testRateLimitingAndSeatGate() {
           return { rows: [{ count: cur + 1 }] };
         }
         if (sql.includes('INSERT INTO suppression_registry')) {
-          pgSup.push({ id: params[0], owner_uid: params[1], phone: params[5], email: params[6], reason: params[7] });
+          pgSup.push({ id: params[0], owner_uid: params[1], master_lead_id: params[2], prospect_id: params[3], assignment_id: params[4], phone: params[5], email: params[6], reason: params[7] });
+          return { rows: [], rowCount: 1 };
+        }
+        if (sql.includes('DELETE FROM suppression_registry')) {
+          const isOp = Boolean(params[0]);
+          const uid = params[1];
+          const targetPhone = params[2];
+          const removed = pgSup.filter(r => (isOp || r.owner_uid === uid) && r.phone === targetPhone);
+          pgSup = pgSup.filter(r => !removed.includes(r));
+          return { rows: removed, rowCount: removed.length };
+        }
+        if (sql.includes('INSERT INTO routing_logs')) {
+          pgAuditLogs.push({ event: params[0], payload: JSON.parse(params[3]) });
           return { rows: [], rowCount: 1 };
         }
         if (sql.includes('SELECT * FROM suppression_registry')) {
@@ -200,8 +263,12 @@ async function testRateLimitingAndSeatGate() {
     assert.strictEqual((await pgRepo.consumeRateLimit({ uid: 'u1', action: 'street_view', bucket, limit: 2 })).allowed, false);
     await pgRepo.addSuppressionEntry({ callerUid: 'u1', callerEmail: 'a@b.com', data: { phone: '952-555-0199', reason: 'dnc' } });
     assert.strictEqual((await pgRepo.listSuppressionEntries({ callerUid: 'u1' })).length, 1);
+    const pgCleared = await pgRepo.removeSuppressionEntry({ uid: 'u1', callerEmail: 'a@b.com', phone: '952-555-0199' });
+    assert.strictEqual(pgCleared.removedCount, 1);
+    assert.strictEqual((await pgRepo.listSuppressionEntries({ callerUid: 'u1' })).length, 0);
+    assert.ok(pgAuditLogs.some(l => l.payload.type === 'suppression_cleared'));
 
-    console.log('PASS: Gate 1 launch controls (per-user rate limits HTTP 429, canceled-seat gate 403, TCPA/DNC suppression Firestore+Postgres) (10/10)');
+    console.log('PASS: Gate 1 launch controls (per-user rate limits HTTP 429, canceled-seat gate 403, TCPA/DNC suppression add+clear Firestore+Postgres) (14/14)');
   } finally {
     global.fetch = origFetch;
   }

@@ -562,6 +562,67 @@ paths:
                 notes: { type: string }
       responses:
         '200': { description: Suppression recorded }
+  /v1/suppression/clear:
+    post:
+      tags: [Workspace]
+      summary: Clear a TCPA / Do-Not-Contact suppression entry and restore caller-owned assignment status
+      security: [{ BearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                suppressionId: { type: string }
+                masterLeadId: { type: string }
+                prospectId: { type: string }
+                assignmentId: { type: string }
+                phone: { type: string }
+                email: { type: string }
+      responses:
+        '200': { description: Suppression cleared }
+  /v1/intel/ripple-radar:
+    post:
+      tags: [Leads]
+      summary: Run 0.75-mile Haversine Ripple Radar neighbor matching across caller's non-DNC real estate leads
+      security: [{ BearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [anchorLat, anchorLng]
+              properties:
+                anchorLat: { type: number }
+                anchorLng: { type: number }
+                anchorContactId: { type: string, nullable: true }
+                radiusMiles: { type: number, default: 0.75 }
+                maxResults: { type: integer, default: 50 }
+                marketRateBps: { type: integer, default: 600 }
+      responses:
+        '200': { description: Ranked nearby non-DNC homeowner matches }
+  /v1/intel/equity-refi:
+    get:
+      tags: [Leads]
+      summary: Scan caller's non-DNC real estate leads for MOVE_UP_EQUITY and REFI_WINDOW opportunities
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - name: marketRateBps
+          in: query
+          schema: { type: integer, default: 600 }
+        - name: minRefiSpreadBps
+          in: query
+          schema: { type: integer, default: 50 }
+        - name: minEquityPct
+          in: query
+          schema: { type: number, default: 35 }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 200 }
+      responses:
+        '200': { description: Flagged move-up equity and refinance opportunities }
   /v1/admin/readiness:
     get:
       tags: [Admin]

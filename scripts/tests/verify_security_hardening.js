@@ -18,6 +18,13 @@ const { createFirestoreRepository } = require(path.join(ADM_DIR, 'functions/lib/
 const { createPostgresRepository } = require(path.join(ADM_DIR, 'functions/lib/postgres_repository'));
 const { verifyOidcJwt } = require(path.join(ADM_DIR, 'functions/portable/auth_verifier'));
 const { createPortableApp } = require(path.join(ADM_DIR, 'functions/portable/http_app'));
+const {
+  CRM_DISPATCH,
+  assertSafeHttpsUrl,
+  assertPublicResolvedHttpsUrl,
+  normalizeLeadPayload,
+} = require(path.join(ADM_DIR, 'functions/crm'));
+const { sendClickContractsOutboundHandoff } = require(path.join(ADM_DIR, 'functions/click_contracts'));
 
 function b64url(input) {
   return Buffer.from(input).toString('base64').replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
@@ -235,6 +242,116 @@ async function run() {
   assert.ok(!/match\s+\/advisor_pool\/\{uid\}[\s\S]{0,250}allow\s+write\s*:/.test(rules), 'advisor_pool must not grant unrestricted allow write');
   assert.ok(/match\s+\/sentinel_findings\/\{docId\}[\s\S]{0,120}isOperator\(\)/.test(rules), 'sentinel_findings must be operator-only');
   console.log('PASS: Dockerfile, .dockerignore, and firestore.rules security invariants verified');
+
+  // ── 5. Outbound SSRF Hardening: IPv4/IPv6/IMDS/ULA/CGNAT/Mapped-IPv6/Trailing-Dot/DNS Rebinding + redirect:'error' ──
+  for (const badUrl of [
+    'https://[::1]/hook',
+    'https://[::]/hook',
+    'https://[::ffff:127.0.0.1]/hook',
+    'https://[::ffff:8.8.8.8]/hook',
+    'https://[fd00:ec2::254]/latest/meta-data',
+    'https://[fc00::1]/hook',
+    'https://[fe80::1]/hook',
+    'https://100.64.0.1/hook',
+    'https://0.0.0.0/hook',
+    'https://169.254.169.254/latest/meta-data',
+    'https://localhost./hook',
+    'https://hooks.example.com./hook',
+    'https://metadata.google.internal/computeMetadata/v1',
+    'https://svc.localdomain/hook',
+    'https://2130706433/hook',
+    'https://0x7f000001/hook',
+  ]) {
+    assert.throws(() => assertSafeHttpsUrl(badUrl, 'Webhook URL'), /not allowed/i, `Expected assertSafeHttpsUrl to reject ${badUrl}`);
+  }
+
+  for (const rebindIp of [
+    '169.254.169.254',
+    '127.0.0.1',
+    '10.0.0.8',
+    '172.20.0.1',
+    '192.168.1.50',
+    '100.64.10.2',
+    '0.0.0.0',
+    '::1',
+    'fe80::1',
+    'fd00:ec2::254',
+    'fc00::99',
+    '::ffff:127.0.0.1',
+  ]) {
+    await assert.rejects(
+      () => assertPublicResolvedHttpsUrl('https://rebind.example.com/hook', 'Webhook URL', {
+        dnsLookup: async () => [{ address: rebindIp }],
+      }),
+      /blocked|non-public/i,
+      `Expected assertPublicResolvedHttpsUrl to block resolved IP ${rebindIp}`
+    );
+  }
+
+  await assert.rejects(
+    () => assertPublicResolvedHttpsUrl('https://nxdomain.invalid/hook', 'Webhook URL', {
+      dnsLookup: async () => { const e = new Error('getaddrinfo ENOTFOUND'); e.code = 'ENOTFOUND'; throw e; },
+    }),
+    /could not be resolved/i
+  );
+
+  const okPublic = await assertPublicResolvedHttpsUrl('https://hooks.example.com/catch/123/', 'Webhook URL', {
+    dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+  });
+  assert.strictEqual(okPublic, 'https://hooks.example.com/catch/123');
+
+  // Verify redirect:'error' and pre-fetch DNS rebinding block on CRM webhook + Click Contracts outbound handoff
+  const sampleLead = normalizeLeadPayload({ id: 'l_ssrf', firstName: 'Maya', lastName: 'Lindqvist' });
+  let webhookFetchCalled = false;
+  await assert.rejects(
+    () => CRM_DISPATCH.webhook(
+      sampleLead,
+      { webhookUrl: 'https://rebind.example.com/hook', webhookSecret: 'sec' },
+      'agent@clickcontacts.com',
+      {
+        fetchImpl: async () => { webhookFetchCalled = true; return { ok: true, status: 200, json: async () => ({}) }; },
+        dnsLookup: async () => [{ address: '169.254.169.254' }],
+      }
+    ),
+    /blocked/i
+  );
+  assert.strictEqual(webhookFetchCalled, false, 'CRM webhook must block DNS rebinding before invoking fetch');
+
+  let capturedCrmInit = null;
+  await CRM_DISPATCH.webhook(
+    sampleLead,
+    { webhookUrl: 'https://hooks.example.com/hook', webhookSecret: 'sec' },
+    'agent@clickcontacts.com',
+    {
+      fetchImpl: async (_url, init) => { capturedCrmInit = init; return { ok: true, status: 200, json: async () => ({}) }; },
+      dnsLookup: async () => [{ address: '93.184.216.34' }],
+    }
+  );
+  assert.strictEqual(capturedCrmInit.redirect, 'error', 'CRM outbound fetch must enforce redirect: error');
+
+  let ccFetchCalled = false;
+  await assert.rejects(
+    () => sendClickContractsOutboundHandoff({
+      handoff: { id: 'cc_1', name: 'Maya' },
+      webhookUrl: 'https://rebind-partner.clickcontracts.com/v1/deals',
+      secret: 'cc_real_hmac_secret_12345',
+      fetchImpl: async () => { ccFetchCalled = true; return { ok: true, status: 200, json: async () => ({}) }; },
+      dnsLookup: async () => [{ address: 'fd00:ec2::254' }],
+    }),
+    /blocked/i
+  );
+  assert.strictEqual(ccFetchCalled, false, 'Click Contracts outbound push must block IPv6 IMDS DNS rebinding before fetch');
+
+  let capturedCcInit = null;
+  await sendClickContractsOutboundHandoff({
+    handoff: { id: 'cc_2', name: 'Maya' },
+    webhookUrl: 'https://partner.clickcontracts.com/v1/deals',
+    secret: 'cc_real_hmac_secret_12345',
+    fetchImpl: async (_url, init) => { capturedCcInit = init; return { ok: true, status: 200, json: async () => ({ id: 'ext_1' }) }; },
+    dnsLookup: async () => [{ address: '93.184.216.34' }],
+  });
+  assert.strictEqual(capturedCcInit.redirect, 'error', 'Click Contracts outbound fetch must enforce redirect: error');
+  console.log('PASS: Outbound DNS-resolved SSRF hardening (IPv4/IPv6/IMDS/ULA/CGNAT/mapped-IPv6/trailing-dots/redirect:error)');
 }
 
 run().catch((err) => {

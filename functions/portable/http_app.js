@@ -270,6 +270,12 @@ function createPortableApp({
         result = await handlers.listSuppressed({ repo, caller, data: queryParams });
       } else if (cleanMethod === 'POST' && cleanPath === '/v1/suppression') {
         result = await handlers.suppressContact({ repo, caller, data: parsedBody });
+      } else if (cleanMethod === 'POST' && cleanPath === '/v1/suppression/clear') {
+        result = await handlers.clearSuppression({ repo, caller, data: parsedBody });
+      } else if (cleanMethod === 'POST' && cleanPath === '/v1/intel/ripple-radar') {
+        result = await handlers.runRippleRadar({ repo, caller, data: parsedBody });
+      } else if ((cleanMethod === 'GET' || cleanMethod === 'POST') && cleanPath === '/v1/intel/equity-refi') {
+        result = await handlers.scanEquityAndRefiOpportunities({ repo, caller, data: { ...queryParams, ...parsedBody } });
       } else if (cleanMethod === 'POST' && cleanPath === '/v1/click-contracts/handoff') {
         result = await handlers.pushClickContractsHandoff({ repo, env, caller, data: parsedBody });
       } else if ((cleanMethod === 'GET' || cleanMethod === 'POST') && cleanPath === '/v1/admin/readiness') {
