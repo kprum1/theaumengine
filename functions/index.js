@@ -1161,27 +1161,53 @@ function requireOperator(req) {
 exports.getAdminDashboardData = onCall({ enforceAppCheck: false }, async (req) => {
   requireOperator(req);
 
+  const vertical = String(req.data?.vertical || '').trim().toLowerCase();
+  const isReScoped = vertical === 'real_estate';
+
   const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
-  const [presSnap, poolSnap, evSnap, assignSnap, mlSnap, allAssignSnap, govSnap, econSnap, outcomesSnap, totalMasterLeadsCount, totalAssignmentsCount] = await Promise.all([
+  const [presSnap, poolSnap, evSnap, assignSnap, mlSnap, mlPhoneSnap, allAssignSnap, govSnap, econSnap, outcomesSnap, totalMasterLeadsCount, totalAssignmentsCount] = await Promise.all([
     db.collection('operator_presence').orderBy('lastSeen', 'desc').get().catch(() => ({ docs: [] })),
     db.collection('advisor_pool').get().catch(() => ({ docs: [] })),
     db.collection('funnel_events').where('ts', '>=', since).limit(3000).get().catch(() => ({ docs: [] })),
     db.collection('lead_assignments').where('assignedAt', '>=', since).limit(2000).get().catch(() => ({ docs: [] })),
-    db.collection('master_leads').orderBy('ingestedAt', 'desc').limit(500).get().catch(() => ({ docs: [] })),
+    (isReScoped
+      ? db.collection('master_leads').where('vertical', '==', 'real_estate').limit(250).get()
+      : db.collection('master_leads').orderBy('ingestedAt', 'desc').limit(500).get()
+    ).catch(() => ({ docs: [] })),
+    (isReScoped
+      ? db.collection('master_leads').where('vertical', '==', 'real_estate').where('phone', '>', '').limit(150).get()
+      : Promise.resolve({ docs: [] })
+    ).catch(() => ({ docs: [] })),
     db.collection('lead_assignments').limit(5000).get().catch(() => ({ docs: [] })),
     db.collection('governance_flags').orderBy('flaggedAt', 'desc').limit(200).get().catch(() => ({ docs: [] })),
     db.collection('pilot_economics').get().catch(() => ({ docs: [] })),
     db.collection('outreach_outcomes').limit(2000).get().catch(() => ({ docs: [] })),
-    countQuery(db.collection('master_leads')).catch(() => 0),
+    (isReScoped
+      ? countQuery(db.collection('master_leads').where('vertical', '==', 'real_estate'))
+      : countQuery(db.collection('master_leads'))
+    ).catch(() => 0),
     countQuery(db.collection('lead_assignments')).catch(() => 0),
   ]);
+
+  const rawAdvisors = poolSnap.docs.map(d => ({ uid: d.id, ...d.data() }));
+  const scopedAdvisors = isReScoped
+    ? rawAdvisors.filter(a =>
+        String(a.vertical || '').toLowerCase() === 'real_estate' ||
+        String(a.app || '').toLowerCase() === 'click_contacts' ||
+        OPERATOR_ALLOWLIST.includes(String(a.email || '').toLowerCase())
+      )
+    : rawAdvisors;
+  const scopedUidSet = new Set(scopedAdvisors.map(a => a.uid));
 
   const ownerMap = {};
   const deliveredByUid = {};
   const bookedAssignByUid = {};
+  let scopedAssignTotal = 0;
   allAssignSnap.docs.forEach(d => {
     const la = d.data();
     if (la.ownershipStatus === 'released') return;
+    if (isReScoped && la.ownerUid && !scopedUidSet.has(la.ownerUid)) return;
+    scopedAssignTotal++;
     if (la.masterLeadId && la.ownerUid) {
       ownerMap[la.masterLeadId] = la.ownerUid;
     }
@@ -1196,9 +1222,12 @@ exports.getAdminDashboardData = onCall({ enforceAppCheck: false }, async (req) =
   const sentEventsByUid = {};
   const replyEventsByUid = {};
   const bookedEventsByUid = {};
+  const scopedEvents = [];
   evSnap.docs.forEach(d => {
     const e = d.data();
     const uid = e.advisorUid;
+    if (isReScoped && uid && !scopedUidSet.has(uid)) return;
+    scopedEvents.push(e);
     if (!uid) return;
     if (e.event === 'outreach_sent') sentEventsByUid[uid] = (sentEventsByUid[uid] || 0) + 1;
     else if (e.event === 'reply_logged') replyEventsByUid[uid] = (replyEventsByUid[uid] || 0) + 1;
@@ -1206,8 +1235,11 @@ exports.getAdminDashboardData = onCall({ enforceAppCheck: false }, async (req) =
   });
 
   const outcomesByUid = {};
+  const scopedOutcomes = [];
   outcomesSnap.docs.forEach(d => {
     const o = d.data();
+    if (isReScoped && o.advisorUid && !scopedUidSet.has(o.advisorUid)) return;
+    scopedOutcomes.push({ id: d.id, ...o });
     if (o.advisorUid) {
       outcomesByUid[o.advisorUid] = (outcomesByUid[o.advisorUid] || 0) + 1;
     }
@@ -1218,9 +1250,8 @@ exports.getAdminDashboardData = onCall({ enforceAppCheck: false }, async (req) =
     econByUid[d.id] = d.data() || {};
   });
 
-  const unitEconomics = poolSnap.docs.map(d => {
-    const adv = d.data() || {};
-    const uid = d.id;
+  const unitEconomics = scopedAdvisors.map(adv => {
+    const uid = adv.uid;
     const econ = econByUid[uid] || {};
     return {
       uid,
@@ -1238,18 +1269,59 @@ exports.getAdminDashboardData = onCall({ enforceAppCheck: false }, async (req) =
     };
   });
 
+  const rawMasterDocs = isReScoped ? [...mlPhoneSnap.docs, ...mlSnap.docs] : mlSnap.docs;
+  const seenLeadIds = new Set();
+  const masterLeads = [];
+  for (const d of rawMasterDocs) {
+    if (seenLeadIds.has(d.id)) continue;
+    seenLeadIds.add(d.id);
+    const data = d.data() || {};
+    if (isReScoped) {
+      const companyStr = String(data.company || '');
+      if (String(d.id).startsWith('demo_lead_') || /advisory\s+demo\s+holdings/i.test(companyStr)) continue;
+    }
+    masterLeads.push({ id: d.id, ownerUid: ownerMap[d.id] || null, ...data });
+  }
+  if (isReScoped) {
+    masterLeads.sort((a, b) => {
+      const aAssigned = ownerMap[a.id] ? 1 : 0;
+      const bAssigned = ownerMap[b.id] ? 1 : 0;
+      if (bAssigned !== aAssigned) return bAssigned - aAssigned;
+      const aPhone = (a.phone || (Array.isArray(a.phones) && a.phones.length)) ? 1 : 0;
+      const bPhone = (b.phone || (Array.isArray(b.phones) && b.phones.length)) ? 1 : 0;
+      if (bPhone !== aPhone) return bPhone - aPhone;
+      return (Number(b.homeValue) || 0) - (Number(a.homeValue) || 0);
+    });
+  }
+
+  const allPresence = presSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+  const scopedPresence = isReScoped
+    ? allPresence.filter(p => scopedUidSet.has(p.uid || p.id) || OPERATOR_ALLOWLIST.includes(String(p.email || '').toLowerCase()))
+    : allPresence;
+
+  const allAssigns = assignSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+  const scopedAssigns = isReScoped
+    ? allAssigns.filter(a => scopedUidSet.has(a.ownerUid || a.advisorUid || ''))
+    : allAssigns;
+
+  const allFlags = govSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+  const scopedFlags = isReScoped
+    ? allFlags.filter(f => !f.ownerUid || scopedUidSet.has(f.ownerUid))
+    : allFlags;
+
   return {
-    presence:        presSnap.docs.map(d => ({ id: d.id, ...d.data() })),
-    advisors:        poolSnap.docs.map(d => ({ uid: d.id, ...d.data() })),
-    events:          evSnap.docs.map(d => d.data()),
-    assigns:         assignSnap.docs.map(d => ({ id: d.id, ...d.data() })),
-    masterLeads:     mlSnap.docs.map(d => ({ id: d.id, ownerUid: ownerMap[d.id] || null, ...d.data() })),
-    governanceFlags: govSnap.docs.map(d => ({ id: d.id, ...d.data() })),
+    presence:        scopedPresence,
+    advisors:        scopedAdvisors,
+    events:          scopedEvents,
+    assigns:         scopedAssigns,
+    masterLeads,
+    governanceFlags: scopedFlags,
     unitEconomics,
+    ...(isReScoped ? { outcomes: scopedOutcomes.slice(0, 200) } : {}),
     totals: {
       masterLeads: totalMasterLeadsCount,
-      assignments: totalAssignmentsCount,
-      advisors:    poolSnap.docs.length,
+      assignments: isReScoped ? scopedAssignTotal : totalAssignmentsCount,
+      advisors:    scopedAdvisors.length,
     },
   };
 });
