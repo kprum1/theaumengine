@@ -258,6 +258,8 @@ function createPortableApp({
         result = await handlers.saveCrmConfig({ repo, caller, data: parsedBody });
       } else if (cleanMethod === 'POST' && cleanPath === '/v1/crm/sync') {
         result = await handlers.syncLead({ repo, env, caller, data: parsedBody });
+      } else if (cleanMethod === 'POST' && cleanPath === '/v1/crm/sync-bulk') {
+        result = await handlers.syncLeadsBulk({ repo, env, caller, data: parsedBody });
       } else if (cleanMethod === 'POST' && cleanPath === '/v1/google/extract-deal') {
         result = await handlers.extractDeal({ repo, env, caller, data: parsedBody });
       } else if (cleanMethod === 'POST' && cleanPath === '/v1/google/ad-copy') {
@@ -295,9 +297,12 @@ function createPortableApp({
       };
     } catch (err) {
       return {
-        status: _mapServiceErrorStatus(err),
+        status: err?.status || _mapServiceErrorStatus(err),
         headers: { 'Content-Type': 'application/json', ...cors },
-        body: JSON.stringify({ error: err?.message || 'Internal error' }),
+        body: JSON.stringify({
+          error: err?.message || 'Internal error',
+          ...(err?.unconfigured ? { unconfigured: true } : {}),
+        }),
       };
     }
   }

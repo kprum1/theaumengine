@@ -177,6 +177,151 @@ async function syncLead({ repo, env = process.env, caller, data }) {
   }
 }
 
+async function syncLeadsBulk({ repo, env = process.env, caller, data }) {
+  await assertActiveSeat({ repo, caller });
+  const { provider, contacts } = data || {};
+  const key = typeof provider === 'string' ? provider.trim().toLowerCase() : '';
+  const handler = CRM_DISPATCH[key];
+  if (!handler) {
+    throw _serviceError('invalid-argument', `Unsupported CRM provider "${provider}".`);
+  }
+  if (!Array.isArray(contacts)) {
+    throw _serviceError('invalid-argument', 'contacts array is required.');
+  }
+  if (contacts.length > 50) {
+    throw _serviceError('invalid-argument', 'Bulk CRM sync accepts at most 50 contacts per request.');
+  }
+
+  const credsDoc = await repo.loadUserCrmSecrets(caller.uid);
+  const summary = sanitizeCrmDocSummary(credsDoc || {});
+  const providerCreds = credsDoc?.[key];
+  if (!providerCreds || !summary?.[key]?.configured) {
+    const err = _serviceError('invalid-argument', 'CRM provider credentials not configured');
+    err.unconfigured = true;
+    err.status = 400;
+    throw err;
+  }
+
+  await enforceRateLimit({ repo, caller, action: 'crm_sync', env });
+
+  const suppressions = typeof repo.listSuppressionEntries === 'function'
+    ? await repo.listSuppressionEntries({ callerUid: caller.uid, limit: 500 }).catch(() => [])
+    : [];
+  const suppressionLookup = buildSuppressionLookup(suppressions);
+  const norm10 = (raw) => {
+    const d = String(raw || '').replace(/\D/g, '');
+    return (d.length === 11 && d.startsWith('1')) ? d.slice(1) : d;
+  };
+  const suppressedPhones10 = new Set();
+  for (const s of suppressions) {
+    if (s && s.phone) {
+      const p10 = norm10(s.phone);
+      if (p10.length >= 7) suppressedPhones10.add(p10);
+    }
+  }
+
+  let synced = 0;
+  let skippedDnc = 0;
+  let failed = 0;
+  const results = [];
+
+  for (const item of contacts) {
+    if (!item || typeof item !== 'object') {
+      failed++;
+      results.push({ masterLeadId: null, ok: false, error: 'Invalid contact payload' });
+      continue;
+    }
+    const rawLead = (item.lead && typeof item.lead === 'object' && !Array.isArray(item.lead)) ? item.lead : item;
+    const rawMid = item.masterLeadId || item.contactId || rawLead.masterLeadId || null;
+    const masterLeadId = (typeof rawMid === 'string' && rawMid.trim())
+      ? rawMid.trim().replace(/^(?:fs_|al_|aws_)/, '')
+      : null;
+
+    if (
+      isLeadSuppressedOrDnc(rawLead, item, suppressionLookup) ||
+      (rawLead.phone && suppressedPhones10.has(norm10(rawLead.phone)))
+    ) {
+      skippedDnc++;
+      results.push({ masterLeadId: masterLeadId || rawLead.id || null, ok: false, skippedDnc: true, reason: 'dnc' });
+      continue;
+    }
+
+    let serverLead = {};
+    if (masterLeadId) {
+      try {
+        await repo.verifyCallerLeadAccess(caller.uid, caller.email, masterLeadId);
+        const ml = typeof repo.getMasterLead === 'function' ? await repo.getMasterLead(masterLeadId) : null;
+        if (ml) {
+          if (
+            isLeadSuppressedOrDnc(ml, null, suppressionLookup) ||
+            (ml.phone && suppressedPhones10.has(norm10(ml.phone)))
+          ) {
+            skippedDnc++;
+            results.push({ masterLeadId, ok: false, skippedDnc: true, reason: 'dnc' });
+            continue;
+          }
+          serverLead = { masterLeadId: ml.id || masterLeadId, ...ml };
+        }
+      } catch (accessErr) {
+        failed++;
+        results.push({ masterLeadId, ok: false, error: accessErr?.message || 'Access denied for contact.' });
+        continue;
+      }
+    }
+
+    const mergedLead = normalizeLeadPayload({
+      ...serverLead,
+      ...rawLead,
+      masterLeadId: masterLeadId || rawLead.masterLeadId || null,
+    });
+    if (
+      isLeadSuppressedOrDnc(mergedLead, null, suppressionLookup) ||
+      (mergedLead.phone && suppressedPhones10.has(norm10(mergedLead.phone)))
+    ) {
+      skippedDnc++;
+      results.push({ masterLeadId: mergedLead.id || null, ok: false, skippedDnc: true, reason: 'suppression_registry' });
+      continue;
+    }
+
+    try {
+      const syncRes = await handler(mergedLead, providerCreds, caller.email);
+      synced++;
+      results.push({
+        masterLeadId: mergedLead.id || null,
+        ok: true,
+        remoteId: syncRes?.remoteId || null,
+      });
+    } catch (err) {
+      failed++;
+      results.push({
+        masterLeadId: mergedLead.id || null,
+        ok: false,
+        error: err?.message || 'CRM sync failed.',
+      });
+    }
+  }
+
+  await repo.logAudit('crm_bulk_sync', {
+    provider: key,
+    ownerUid: caller.uid,
+    requested: contacts.length,
+    synced,
+    skippedDnc,
+    failed,
+    agentId: 'syncLeadsToCRMBulk_v1',
+    detail: `Bulk CRM sync (${key}): ${synced} synced, ${skippedDnc} skipped DNC, ${failed} failed`,
+  });
+
+  return {
+    ok: true,
+    provider: key,
+    synced,
+    skippedDnc,
+    failed,
+    results,
+  };
+}
+
 async function enrichLead({ repo, env = process.env, caller, data }) {
   await assertActiveSeat({ repo, caller });
   const { masterLeadId, force, includePropertyDetails } = data || {};
@@ -834,6 +979,7 @@ module.exports = {
   saveCrmConfig,
   getCrmStatus,
   syncLead,
+  syncLeadsBulk,
   enrichLead,
   extractDeal,
   generateAdCopy,
