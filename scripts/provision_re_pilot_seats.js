@@ -27,7 +27,8 @@ const db = admin.firestore();
 const auth = admin.auth();
 
 const DRY_RUN = !process.argv.includes('--apply');
-const LEADS_PER_SEAT = 10;
+const CALLABLE_PER_SEAT = 10;
+const FULL_SPEC_PER_SEAT = 10;
 const DEMO_PASSWORD = process.env.CC_DEMO_PASSWORD || 'ClickDemo#2026!';
 
 const PILOT_SEATS = [
@@ -37,6 +38,7 @@ const PILOT_SEATS = [
     displayName: 'Elena Lindholm',
     firmName: 'Lake Minnetonka Luxury Group',
     preferredCities: ['Wayzata', 'Orono', 'Excelsior', 'Deephaven', 'Shorewood'],
+    specCities: ['Stillwater', 'Dellwood', 'Afton', 'Lake Elmo', 'Mahtomedi', 'Prior Lake'],
     nicheIds: ['re-high-equity', 're-relocation'],
     office: { city: 'Wayzata', state: 'MN' },
     plan: 'solo',
@@ -48,6 +50,7 @@ const PILOT_SEATS = [
     displayName: 'Marcus Sterling',
     firmName: 'Twin Cities Multifamily Partners',
     preferredCities: ['Edina', 'Minneapolis', 'St Louis Park', 'Golden Valley'],
+    specCities: ['North Oaks', 'Saint Paul', 'Mendota Heights', 'Sunfish Lake', 'Shoreview'],
     nicheIds: ['re-developers', 're-high-equity'],
     office: { city: 'Edina', state: 'MN' },
     plan: 'team',
@@ -59,6 +62,7 @@ const PILOT_SEATS = [
     displayName: 'Sofia Alvarez',
     firmName: 'Carver County Estates Team',
     preferredCities: ['Chanhassen', 'Chaska', 'Victoria', 'Waconia'],
+    specCities: ['Chanhassen', 'Chaska', 'Victoria', 'Waconia', 'Carver'],
     nicheIds: ['re-high-equity', 're-expired-fsbo'],
     office: { city: 'Chanhassen', state: 'MN' },
     plan: 'team',
@@ -70,6 +74,7 @@ const PILOT_SEATS = [
     displayName: 'David Okafor',
     firmName: 'West Metro Relocation Advisors',
     preferredCities: ['Minnetonka', 'Plymouth', 'Eden Prairie', 'Medina'],
+    specCities: ['Prior Lake', 'Lakeville', 'Savage', 'Shakopee', 'Credit River'],
     nicheIds: ['re-relocation', 're-high-equity'],
     office: { city: 'Minnetonka', state: 'MN' },
     plan: 'solo',
@@ -81,6 +86,7 @@ const PILOT_SEATS = [
     displayName: 'Hannah Lindstrom',
     firmName: 'Northstar Probate & Downsizing',
     preferredCities: ['Wayzata', 'Minnetonka', 'Edina', 'Mound', 'Hopkins'],
+    specCities: ['White Bear Lake', 'Woodbury', 'Eagan', 'Rosemount', 'Jordan'],
     nicheIds: ['re-probate', 're-high-equity'],
     office: { city: 'Wayzata', state: 'MN' },
     plan: 'solo',
@@ -112,34 +118,51 @@ async function ensureAuthUser(seat) {
 async function main() {
   console.log(`\nProvisioning 5 MN Real Estate Pilot Demo Seats (demo1..demo5) | mode=${DRY_RUN ? 'DRY RUN' : 'APPLY'}`);
 
-  // Load callable MN real_estate leads (must have a phone number + name + address)
+  // Load MN real_estate leads (callable pool + full-spec GIS estate pool)
   const snap = await db.collection('master_leads')
     .where('vertical', '==', 'real_estate')
     .get();
 
   const callableMnLeads = [];
+  const fullSpecMnLeads = [];
   for (const doc of snap.docs) {
     const d = doc.data() || {};
     if (String(d.state || '').toUpperCase() !== 'MN') continue;
     if (d.doNotContact === true || d.suppressed === true) continue;
-    const hasPhone = Boolean(d.phone && String(d.phone).trim());
     const hasName = Boolean(d.firstName || d.fullName);
     const hasAddr = Boolean(d.propertyAddress || d.address);
-    if (!hasPhone || !hasName || !hasAddr) continue;
-    callableMnLeads.push({ id: doc.id, data: d });
+    if (!hasName || !hasAddr) continue;
+
+    if (d.phone && String(d.phone).trim()) {
+      callableMnLeads.push({ id: doc.id, data: d });
+    }
+    if (Number(d.sqft) > 0 && Number(d.buildYear) > 0 && (Number(d.annualTax) > 0 || Number(d.lotAcres) > 0)) {
+      fullSpecMnLeads.push({ id: doc.id, data: d });
+    }
   }
 
-  // Prefer leads with sqft + email + highest home value
+  // Prefer callable leads with richest GIS fields (annualTax, lotAcres/lotSqFt, buildYear) + email + value
   callableMnLeads.sort((a, b) => {
-    const scoreA = (a.data.sqft ? 4 : 0) + (a.data.email ? 2 : 0) + (a.data.buildYear ? 1 : 0);
-    const scoreB = (b.data.sqft ? 4 : 0) + (b.data.email ? 2 : 0) + (b.data.buildYear ? 1 : 0);
+    const scoreA = (a.data.sqft ? 6 : 0) + (a.data.annualTax ? 3 : 0) + (a.data.lotAcres || a.data.lotSqFt ? 2 : 0) + (a.data.email ? 1 : 0) + (a.data.buildYear ? 1 : 0);
+    const scoreB = (b.data.sqft ? 6 : 0) + (b.data.annualTax ? 3 : 0) + (b.data.lotAcres || b.data.lotSqFt ? 2 : 0) + (b.data.email ? 1 : 0) + (b.data.buildYear ? 1 : 0);
     if (scoreB !== scoreA) return scoreB - scoreA;
     return Number(b.data.homeValue || 0) - Number(a.data.homeValue || 0);
   });
 
-  console.log(`Found ${callableMnLeads.length} callable MN real_estate leads with verified phone + address.`);
-  if (callableMnLeads.length < PILOT_SEATS.length * LEADS_PER_SEAT) {
-    throw new Error(`Need at least ${PILOT_SEATS.length * LEADS_PER_SEAT} callable MN leads, found ${callableMnLeads.length}`);
+  // Prefer GIS estates with beds + baths + annualTax + schoolDistrict + subdivision + high homeValue
+  fullSpecMnLeads.sort((a, b) => {
+    const specA = (a.data.beds ? 3 : 0) + (a.data.baths ? 2 : 0) + (a.data.annualTax ? 2 : 0) + (a.data.salePrice ? 1 : 0) + (a.data.subdivision ? 1 : 0);
+    const specB = (b.data.beds ? 3 : 0) + (b.data.baths ? 2 : 0) + (b.data.annualTax ? 2 : 0) + (b.data.salePrice ? 1 : 0) + (b.data.subdivision ? 1 : 0);
+    if (specB !== specA) return specB - specA;
+    return Number(b.data.homeValue || 0) - Number(a.data.homeValue || 0);
+  });
+
+  console.log(`Found ${callableMnLeads.length} callable MN leads & ${fullSpecMnLeads.length} full-spec MN GIS estates.`);
+  if (callableMnLeads.length < PILOT_SEATS.length * CALLABLE_PER_SEAT) {
+    throw new Error(`Need at least ${PILOT_SEATS.length * CALLABLE_PER_SEAT} callable MN leads, found ${callableMnLeads.length}`);
+  }
+  if (fullSpecMnLeads.length < PILOT_SEATS.length * FULL_SPEC_PER_SEAT) {
+    throw new Error(`Need at least ${PILOT_SEATS.length * FULL_SPEC_PER_SEAT} full-spec MN GIS leads, found ${fullSpecMnLeads.length}`);
   }
 
   const usedLeadIds = new Set();
@@ -148,23 +171,45 @@ async function main() {
 
   for (const seat of PILOT_SEATS) {
     const prefSet = new Set(seat.preferredCities.map(c => c.toLowerCase()));
+    const specSet = new Set((seat.specCities || []).map(c => c.toLowerCase()));
     const picked = [];
+    let specCount = 0;
+    let callCount = 0;
 
-    // First pass: preferred territory cities
+    // 1) Pick 10 full-spec GIS estates (prefer seat's specCities)
+    for (const item of fullSpecMnLeads) {
+      if (specCount >= FULL_SPEC_PER_SEAT) break;
+      if (usedLeadIds.has(item.id)) continue;
+      if (specSet.has(String(item.data.city || '').toLowerCase())) {
+        picked.push(item);
+        usedLeadIds.add(item.id);
+        specCount++;
+      }
+    }
+    for (const item of fullSpecMnLeads) {
+      if (specCount >= FULL_SPEC_PER_SEAT) break;
+      if (usedLeadIds.has(item.id)) continue;
+      picked.push(item);
+      usedLeadIds.add(item.id);
+      specCount++;
+    }
+
+    // 2) Pick 10 callable MN leads (prefer seat's preferredCities)
     for (const item of callableMnLeads) {
-      if (picked.length >= LEADS_PER_SEAT) break;
+      if (callCount >= CALLABLE_PER_SEAT) break;
       if (usedLeadIds.has(item.id)) continue;
       if (prefSet.has(String(item.data.city || '').toLowerCase())) {
         picked.push(item);
         usedLeadIds.add(item.id);
+        callCount++;
       }
     }
-    // Second pass: top remaining MN callable leads
     for (const item of callableMnLeads) {
-      if (picked.length >= LEADS_PER_SEAT) break;
+      if (callCount >= CALLABLE_PER_SEAT) break;
       if (usedLeadIds.has(item.id)) continue;
       picked.push(item);
       usedLeadIds.add(item.id);
+      callCount++;
     }
 
     if (DRY_RUN) {
@@ -228,8 +273,15 @@ async function main() {
       updatedAt: now,
     }, { merge: true });
 
-    // Remove any older pilot_re assignments for this uid before writing clean 10-lead set
+    // Cleanly replace prior pilot_re assignments for this uid before writing updated 20-lead set
+    const existingAssigns = await db.collection('lead_assignments').where('ownerUid', '==', uid).get();
+    const keepIds = new Set(picked.map(lead => `pilot_re_${seat.slug}_${lead.id}`));
     const batch = db.batch();
+    for (const doc of existingAssigns.docs) {
+      if (doc.id.startsWith(`pilot_re_${seat.slug}_`) && !keepIds.has(doc.id)) {
+        batch.delete(doc.ref);
+      }
+    }
     for (let i = 0; i < picked.length; i++) {
       const lead = picked[i];
       const assignDocId = `pilot_re_${seat.slug}_${lead.id}`;
@@ -238,7 +290,7 @@ async function main() {
         ownerUid: uid,
         advisorUid: uid,
         ownershipStatus: 'active',
-        assignedBy: 'provision_re_pilot_seats_v1',
+        assignedBy: 'provision_re_pilot_seats_v2',
         status: i < 2 ? 'Engaged' : (i < 5 ? 'Contacted' : 'New'),
         advisorStatus: i < 2 ? 'Engaged' : (i < 5 ? 'Contacted' : 'New'),
         priorityScore: lead.data.priorityScore || 85,

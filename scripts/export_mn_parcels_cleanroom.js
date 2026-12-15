@@ -77,6 +77,16 @@ function sanitizeParcelForClickContacts(docId, d, suppressedPhones, suppressedEm
 
   const fullName = String(d.fullName || d.name || `${d.firstName || ''} ${d.lastName || ''}`.trim() || 'Homeowner').trim();
 
+  const pidStr = String(d.propertyPid || '').toUpperCase();
+  const srcStr = String(d.source || '').toLowerCase();
+  const inferredCounty = d.county
+    || (pidStr.startsWith('HE-') || srcStr.includes('hennepin') ? 'Hennepin' : null)
+    || (pidStr.startsWith('CA-') || srcStr.includes('carver') ? 'Carver' : null)
+    || (pidStr.startsWith('WA-') || srcStr.includes('washington') ? 'Washington' : null)
+    || (pidStr.startsWith('RA-') || srcStr.includes('ramsey') ? 'Ramsey' : null)
+    || (pidStr.startsWith('DA-') || srcStr.includes('dakota') ? 'Dakota' : null)
+    || (pidStr.startsWith('SC-') || srcStr.includes('scott') ? 'Scott' : null);
+
   // Strictly emit clean-room Real Estate & GIS fields (zero AUM / advisor / niche fields)
   return {
     sourceLeadId: docId,
@@ -94,7 +104,7 @@ function sanitizeParcelForClickContacts(docId, d, suppressedPhones, suppressedEm
       ? { lat: Number(d.lat), lng: Number(d.lng) }
       : {}),
     propertyPid: d.propertyPid || null,
-    county: d.county || null,
+    county: inferredCounty,
     homeValue: homeValue ? Math.round(homeValue) : null,
     sqft: Number.isFinite(Number(d.sqft)) ? Number(d.sqft) : null,
     beds: Number.isFinite(Number(d.beds)) ? Number(d.beds) : null,
