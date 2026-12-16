@@ -446,6 +446,18 @@ function chicagoDayAtIso(nowMs, dayOffset, hour, minute = 0) {
   const local = Date.UTC(at.year, at.month - 1, at.day, at.hour, at.minute);
   return new Date(guess - (local - guess)).toISOString();
 }
+// ISO instant for HH:MM Chicago time on the Nth previous business day (Mon-Fri), so seeded past meetings never land on a weekend
+function chicagoBusinessDayAtIso(nowMs, businessDaysBack, hour, minute = 0) {
+  let offset = 0;
+  let counted = 0;
+  while (counted < businessDaysBack) {
+    offset -= 1;
+    const pt = chicagoParts(nowMs + offset * 86400_000);
+    const dow = new Date(Date.UTC(pt.year, pt.month - 1, pt.day)).getUTCDay();
+    if (dow !== 0 && dow !== 6) counted += 1;
+  }
+  return chicagoDayAtIso(nowMs, offset, hour, minute);
+}
 // Shift an instant backwards until it falls inside the TCPA calling/texting window (9:00 AM–7:59 PM CT)
 function tcpaSafeMs(ms) {
   let t = ms;
@@ -734,9 +746,9 @@ function buildMoveBuyersClickAnalytics(nowMs = Date.now()) {
         appointmentType: 'MOVE_BUYERS_CASH_WALKTHROUGH',
         calendarProvider: 'GOOGLE',
         status: 'MET',
-        createdAt: new Date(nowMs - 3 * 86400_000).toISOString(),
-        startAt: chicagoDayAtIso(nowMs, -1, 13, 0),
-        metAt: chicagoDayAtIso(nowMs, -1, 14, 15),
+        createdAt: new Date(nowMs - 6 * 86400_000).toISOString(),
+        startAt: chicagoBusinessDayAtIso(nowMs, 2, 13, 0),
+        metAt: chicagoBusinessDayAtIso(nowMs, 2, 14, 15),
         metNotes: 'Walked property — ARV $625K, Rehab $55K, presenting $382,500 As-Is Cash vs $540K+ Retail.',
       },
       {
@@ -752,8 +764,8 @@ function buildMoveBuyersClickAnalytics(nowMs = Date.now()) {
         appointmentType: 'MOVE_BUYERS_CASH_WALKTHROUGH',
         calendarProvider: 'OUTLOOK',
         status: 'NO_SHOW',
-        createdAt: new Date(nowMs - 4 * 86400_000).toISOString(),
-        startAt: chicagoDayAtIso(nowMs, -2, 11, 0),
+        createdAt: new Date(nowMs - 8 * 86400_000).toISOString(),
+        startAt: chicagoBusinessDayAtIso(nowMs, 3, 11, 0),
         setNotes: 'Weather cancellation — ISA calling to reschedule.',
       },
     ],
