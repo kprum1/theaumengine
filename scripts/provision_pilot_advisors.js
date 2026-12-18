@@ -15,13 +15,15 @@ admin.initializeApp({
 const db   = admin.firestore();
 const auth = admin.auth();
 
+const DRY_RUN = !process.argv.includes('--apply');
+const DEFAULT_PASS = (process.env.PILOT_DEFAULT_PASSWORD || '').trim();
+
 // ── Pilot Advisor Roster ─────────────────────────────────────────────────
 const ADVISORS = [
   {
     firstName:   'Patrick',
     lastName:    'Wight',
     email:       'patrick@patrick.com',
-    password:    'AUM2026!',
     firmName:    'Wight Financial',
     nicheIds:    ['business-owners', 'physicians'],
     geography:   'Phoenix, AZ',
@@ -33,7 +35,6 @@ const ADVISORS = [
     firstName:   'Matt',
     lastName:    'Germshied',
     email:       'matt@matt.com',
-    password:    'AUM2026!',
     firmName:    'Germshied Wealth Management',
     nicheIds:    ['business-owners', 'aircraft-owners'],
     geography:   'Chicago, IL',
@@ -45,7 +46,6 @@ const ADVISORS = [
     firstName:   'Chuck',
     lastName:    'Cooper',
     email:       'chuck@chuck.com',
-    password:    'AUM2026!',
     firmName:    'Cooper Capital Group',
     nicheIds:    ['ai-displaced-executives', 'business-owners'],
     geography:   'Dallas, TX',
@@ -57,7 +57,6 @@ const ADVISORS = [
     firstName:   'Ray',
     lastName:    'Uncle',          // Placeholder last name
     email:       'ray@ray.com',
-    password:    'AUM2026!',
     firmName:    'Ray Financial Advisors',
     nicheIds:    ['physicians', 'charity-board-members'],
     geography:   'Miami, FL',
@@ -69,7 +68,6 @@ const ADVISORS = [
     firstName:   'Andy',
     lastName:    'Belly',
     email:       'andy@andy.com',
-    password:    'AUM2026!',
     firmName:    'Duelly Outdoors / Belly Wealth',
     nicheIds:    ['aircraft-owners', 'business-owners'],
     geography:   'Denver, CO',
@@ -81,6 +79,10 @@ const ADVISORS = [
 
 // ── Main Provisioning Loop ────────────────────────────────────────────────
 async function provisionAdvisors() {
+  if (DRY_RUN) {
+    console.log(JSON.stringify({ mode: 'dry-run', advisors: ADVISORS.map(a => a.email) }, null, 2));
+    return;
+  }
   console.log('\n╔══════════════════════════════════════════════════╗');
   console.log('║   AUM ENGINE — PILOT PROVISIONING               ║');
   console.log('╚══════════════════════════════════════════════════╝\n');
@@ -97,10 +99,13 @@ async function provisionAdvisors() {
       uid = existing.uid;
       console.log(`  ✓ Auth account already exists (uid: ${uid})`);
     } catch (notFound) {
+      if (!DEFAULT_PASS) {
+        throw new Error(`PILOT_DEFAULT_PASSWORD env var is required to create new user ${advisor.email}`);
+      }
       // Create new account
       const userRecord = await auth.createUser({
         email:         advisor.email,
-        password:      advisor.password,
+        password:      DEFAULT_PASS,
         displayName:   `${advisor.firstName} ${advisor.lastName}`,
         emailVerified: true, // skip email verification for pilot
       });
@@ -178,9 +183,7 @@ async function provisionAdvisors() {
   console.log('\n╔══════════════════════════════════════════════════╗');
   console.log('║   PROVISIONING COMPLETE — PILOT CREDENTIALS     ║');
   console.log('╚══════════════════════════════════════════════════╝');
-  console.log('\nSend these credentials to each pilot advisor:\n');
-  console.log('  Login URL:  https://www.theaumengine.com');
-  console.log('  Password:   AUM2026!  (ask them to change on first login)\n');
+  console.log('\nSend credentials securely to each new pilot advisor (password reset or out-of-band link).\n');
 
   results.forEach((r, i) => {
     console.log(`  ${i+1}. ${r.name}`);
